@@ -104,7 +104,7 @@ ssh_relay exec --name <session> --risky "<command>"
 Прочитать `docs/sudo_jobs_design_ru.md` и отдельный раздел `MACHINE_CONTRACT.md`.
 Не выдавать кандидат за принятую интеграцию agent-safe.
 
-1. Требовать daemon той же точной сборки с `--enable-sudo --enable-sudo-jobs`.
+1. Требовать daemon той же точной сборки с `--enable-sudo`.
    Пароль вводит пользователь при запуске daemon; не получать его агенту.
 2. До мутации сохранить UUID задания, UUID транзакции и SHA-256 точных байт
    команды. Проверить JSON ожидания SSH-цели, ключа, SHA и текущего поколения.

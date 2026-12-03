@@ -48,7 +48,7 @@ class SecurityIntegrationTests(unittest.TestCase):
             self.env_patcher.stop()
             self.tmp.cleanup()
 
-    def start_daemon(self, mode: str = "normal", *, expect_session: bool = True) -> subprocess.Popen[str]:
+    def start_daemon(self, mode: str = "normal", *extra_args: str, expect_session: bool = True) -> subprocess.Popen[str]:
         child_env = os.environ.copy()
         child_env.update(self.overrides)
         child_env["SSH_RELAY_SECURITY_CONTROL"] = str(self.control)
@@ -58,7 +58,7 @@ class SecurityIntegrationTests(unittest.TestCase):
         child_env["PYTHONIOENCODING"] = "utf-8"
 
         self.process = subprocess.Popen(
-            [sys.executable, "-u", str(DAEMON_RUNNER)],
+            [sys.executable, "-u", str(DAEMON_RUNNER), *extra_args],
             cwd=str(ROOT),
             env=child_env,
             stdout=subprocess.PIPE,
@@ -263,6 +263,17 @@ class SecurityIntegrationTests(unittest.TestCase):
         result = self.sudo_exec("test:sudo-success")
         self.assertFalse(result.get("ok"))
         self.assertIn("Режим sudo не включён", str(result.get("protocol_error")))
+
+    def test_sudo_job_status_and_dispatch_follow_enable_sudo(self) -> None:
+        for mode, extra_args, enabled in (("normal", (), False), ("sudo", (), True),
+                                          ("sudo", ("--enable-sudo-jobs",), True)):
+            with self.subTest(mode=mode, extra_args=extra_args):
+                self.start_daemon(mode, *extra_args)
+                self.assertIs(self.status()["sudo_jobs_enabled"], enabled)
+                # Неполный запрос различает отказ по флагу и проверку задания без запуска команды.
+                result = self.request("sudo_job", sudo_job={"operation": "start"})
+                self.assertEqual(result["error_code"], "invalid_sudo_job_request" if enabled else "sudo_jobs_not_enabled")
+                self.stop_daemon()
 
     def test_sudo_preserves_nonzero_exit_and_does_not_replay_on_drop(self) -> None:
         self.start_daemon("sudo")

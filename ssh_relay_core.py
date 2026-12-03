@@ -1392,7 +1392,7 @@ def daemon(args: argparse.Namespace) -> int:
                         "replay_schema_version": 1,
                         "sudo_enabled": bool(args.enable_sudo),
                         "sudo_job_schema_version": sudo_jobs_contract.SCHEMA,
-                        "sudo_jobs_enabled": bool(getattr(args, "enable_sudo_jobs", False) and args.enable_sudo),
+                        "sudo_jobs_enabled": bool(args.enable_sudo),
                         "name": session_name,
                         "verified_identity_schema_version": verified_identity_contract.SCHEMA_VERSION,
                         "verified_identity": observed,
@@ -1415,7 +1415,7 @@ def daemon(args: argparse.Namespace) -> int:
                         operation_entered = True
                         return sudo_jobs_contract.daemon_request(
                             request, observed_identity(active_client), active_client,
-                            sudo_password, bool(getattr(args, "enable_sudo_jobs", False) and args.enable_sudo),
+                            sudo_password, args.enable_sudo,
                         )
                     try:
                         result = run_remote_operation(
@@ -2041,11 +2041,10 @@ def build_parser() -> argparse.ArgumentParser:
     daemon_parser.add_argument(
         "--enable-sudo",
         action="store_true",
-        help="Включить явный режим sudo с ручным вводом sudo-пароля в терминале daemon.",
+        help="Разрешить sudo-exec и sudo-job с ручным вводом sudo-пароля в терминале daemon.",
     )
     daemon_parser.add_argument(
-        "--enable-sudo-jobs", action="store_true",
-        help="Дополнительно разрешить длительные sudo-задания systemd; требует --enable-sudo.",
+        "--enable-sudo-jobs", action="store_true", help=argparse.SUPPRESS,
     )
     daemon_parser.add_argument(
         "--detach",
