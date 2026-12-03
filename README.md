@@ -46,7 +46,7 @@ ssh_relay MAJOR.MINOR.PATCH.<8hex>
 * именованные SSH-сессии с парольной или key/certificate-аутентификацией;
 * обязательная проверка host key через доверенный `known_hosts`;
 * `exec` для коротких команд с раздельными stdout/stderr и исходным exit code;
-* `sudo-exec` при явном `daemon --enable-sudo`;
+* `sudo-exec` для коротких команд и `sudo-job` для длительных заданий при явном `daemon --enable-sudo`;
 * `exec --json` и `sudo-exec --json` с машинно различимыми исходами `succeeded`, `not_started`, `command_failed`, `partial_success`, `unknown`;
 * safe `--risky` receipt без полного текста команды, stdout/stderr и session token;
 * `transaction_id`, заранее созданный `receipt_id`, `command_hash` и `receipt_hash` для risky-корреляции;
@@ -522,11 +522,11 @@ systemd: она продолжает работу после обрыва SSH и
 по-прежнему требует доверенного одноразового разрешения в OpenCode для запуска
 и отдельной остановки задания; пользовательские VPS не обновлялись.
 
-Пользователь вручную запускает daemon, разрешая короткие и длительные операции
-sudo двумя отдельными параметрами:
+Пользователь вручную запускает daemon с `--enable-sudo`: этот флаг разрешает
+и короткие команды `sudo-exec`, и длительные задания `sudo-job`.
 
 ```text
-ssh_relay daemon --name vps --host 198.51.100.42 --user donpedro --enable-sudo --enable-sudo-jobs
+ssh_relay daemon --name vps --host 198.51.100.42 --user donpedro --enable-sudo
 ```
 
 Клиент и daemon должны иметь один полный SHA сборки. Нужны Linux с systemd как

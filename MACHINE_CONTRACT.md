@@ -313,7 +313,8 @@ dispatch, не реальный remote risky E2E.
 agent-safe не должен принимать его без отдельной реализации. Спецификация
 жизненного цикла, доверия и восстановления: [решение по #52](docs/sudo_jobs_design_ru.md).
 
-Daemon status объявляет `sudo_job_schema_version=1`, `sudo_jobs_enabled`.
+Daemon status объявляет `sudo_job_schema_version=1` и `sudo_jobs_enabled`.
+Значение `sudo_jobs_enabled`, как и `sudo_enabled`, определяется флагом `--enable-sudo`.
 Для каждого обращения требуется точное `expected_verified_identity` из PR #51,
 повторно проверяемое в том же запросе. Клиент/daemon имеют одинаковый полный
 SHA. Команда `sudo-job` всегда возвращает один JSON без текстового пролога.

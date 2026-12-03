@@ -214,7 +214,7 @@ def main() -> int:
         known_hosts.write_text("test fixture\n", encoding="utf-8")
         arguments.extend(["--known-hosts", str(known_hosts)])
 
-    args = ssh_relay.build_parser().parse_args(arguments)
+    args = ssh_relay.build_parser().parse_args([*arguments, *sys.argv[1:]])
     return int(args.handler(args))
 
 
