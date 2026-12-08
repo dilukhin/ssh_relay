@@ -85,22 +85,23 @@ try {
         if ($restore.ReturnValue -ne 0) { throw "Не удалось вернуть путь службы sshd: $($restore.ReturnValue)" }
     }
     try {
-        $deadline = (Get-Date).AddSeconds(35)
-        do {
-            $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"
-            if (!$profile) { break }
+        $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"
+        if ($profile) {
             try {
                 $profile | Remove-CimInstance -ErrorAction Stop
-                break
             } catch {
-                if ((Get-Date) -ge $deadline) { throw }
-                Start-Sleep -Seconds 1
+                # Служба профилей может удерживать файлы после выхода. Исполнитель
+                # одноразовый, поэтому остаток уходит вместе с виртуальной машиной.
+                Write-Warning "Профиль испытательной записи удалится с виртуальной машиной GitHub: $($_.Exception.Message)"
             }
-        } while ($true)
-        if (Get-CimInstance Win32_UserProfile -Filter "SID='$sid'") { throw 'Профиль испытательной записи не удалён' }
+        }
     } finally {
         if ($stoppedOriginal) { Start-Service sshd }
         Remove-LocalUser -Name $account
         Remove-Item -LiteralPath $root -Recurse -Force
+        if ((Get-LocalUser -Name $account -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $root)) {
+            throw 'Не удалены испытательная учётная запись или каталог стенда'
+        }
+        Write-Output 'Испытательная учётная запись и каталог стенда удалены.'
     }
 }
