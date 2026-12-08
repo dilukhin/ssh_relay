@@ -17,6 +17,26 @@ $createdService = $false
 $configuredService = $false
 $stoppedOriginal = $false
 $startTime = Get-Date
+$taskName = 'SshRelay60-' + [guid]::NewGuid().ToString('N')
+$installedTask = $false
+$taskLog = 'Microsoft-Windows-TaskScheduler/Operational'
+$restoreTaskLog = $false
+$restoreBatchLogon = $false
+
+function Set-TestBatchLogon($members) {
+    $inf = Join-Path $root 'batch-logon.inf'
+    @(
+        '[Unicode]'
+        'Unicode=yes'
+        '[Version]'
+        'signature="$CHICAGO$"'
+        'Revision=1'
+        '[Privilege Rights]'
+        "SeBatchLogonRight = $members"
+    ) | Set-Content -LiteralPath $inf -Encoding unicode
+    & secedit /configure /db (Join-Path $root 'batch-logon.sdb') /cfg $inf /overwrite /areas USER_RIGHTS /quiet
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось настроить право пакетного входа Windows' }
+}
 try {
     $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
     $listener.Start()
@@ -71,13 +91,68 @@ try {
     $env:RELAY_TEST_TARGET_PASSWORD = $password
     $env:RELAY_TEST_TARGET_HOSTKEY = "$key.pub"
     $env:PYTHONIOENCODING = "utf-8"
+    if ($env:RELAY_WINDOWS_JOB_PROBE -eq '1') {
+        if (!(Get-WinEvent -ListLog $taskLog).IsEnabled) {
+            & wevtutil sl $taskLog /e:true
+            if ($LASTEXITCODE -ne 0) { throw 'Не удалось включить журнал Планировщика' }
+            $restoreTaskLog = $true
+        }
+        # Меняется только право пакетного входа одноразовой учётной записи.
+        $policy = Join-Path $root 'user-rights.inf'
+        & secedit /export /cfg $policy /areas USER_RIGHTS /quiet
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось прочитать исходные права пользователей' }
+        $batchLine = Get-Content -LiteralPath $policy | Where-Object { $_ -match '^SeBatchLogonRight\s*=' }
+        $originalBatch = if ($batchLine) { ($batchLine -split '=', 2)[1].Trim() } else { '' }
+        $batchMembers = @($originalBatch, "*$sid") | Where-Object { $_ }
+        Set-TestBatchLogon ($batchMembers -join ',')
+        $restoreBatchLogon = $true
+
+        $jobRoot = Join-Path $root 'scheduled-worker'
+        $spool = Join-Path $jobRoot 'spool'
+        New-Item -ItemType Directory -Path $spool | Out-Null
+        $acl = Get-Acl -LiteralPath $jobRoot
+        $acl.SetSecurityDescriptorSddlForm(
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;$sid)",
+            [System.Security.AccessControl.AccessControlSections]::Access
+        )
+        Set-Acl -LiteralPath $jobRoot -AclObject $acl
+        & icacls $root /grant "*${sid}:(RX)" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось разрешить доступ к каталогу стенда' }
+        & icacls $spool /grant "*${sid}:(OI)(CI)(M)" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось разрешить запись в испытательную очередь' }
+        $worker = Join-Path $jobRoot 'worker.ps1'
+        Get-Content -LiteralPath (Join-Path $PSScriptRoot 'windows_job_worker.ps1') -Raw |
+            Set-Content -LiteralPath $worker -Encoding utf8BOM
+        $powershell = Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        $arguments = '-NoProfile -NonInteractive -File "' + $worker + '" -Spool "' + $spool + '"'
+        $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 4) `
+            -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+        $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(12)
+        Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -Trigger $trigger `
+            -User "$env:COMPUTERNAME\$account" -Password $password -RunLevel Limited | Out-Null
+        $installedTask = $true
+        $env:RELAY_WINDOWS_JOB_SPOOL = $spool
+        $env:RELAY_WINDOWS_JOB_SID = $sid
+    }
     python tests/ci/windows_ssh_target.py
     if ($LASTEXITCODE -ne 0) { throw 'Приёмка Windows OpenSSH Server завершилась ошибкой' }
 } catch {
+    if ($installedTask) {
+        Get-ScheduledTaskInfo -TaskName $taskName | Select-Object LastRunTime, LastTaskResult
+        Get-WinEvent -FilterHashtable @{LogName = $taskLog; StartTime = $startTime} -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -like "*$taskName*" } | Select-Object -First 12 Id, Message | Format-List
+    }
     Get-WinEvent -FilterHashtable @{LogName = 'OpenSSH/Operational'; StartTime = $startTime} -MaxEvents 15 -ErrorAction SilentlyContinue |
         Select-Object -ExpandProperty Message
     throw
 } finally {
+    if ($installedTask) {
+        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+    }
+    if ($restoreBatchLogon) { Set-TestBatchLogon $originalBatch }
+    if ($restoreTaskLog) { & wevtutil sl $taskLog /e:false }
     if ($createdService -or $configuredService) { Stop-Service sshd -ErrorAction SilentlyContinue }
     if ($createdService) { Remove-Service sshd }
     if ($configuredService) {

@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/reverse-ssh-acceptance.yml'
       - 'tests/ci/windows_ssh_target.*'
+      - 'tests/ci/windows_job_*.ps1'
       - 'tests/test_ssh_route.py'
       - 'tests/reverse_ssh_fixture.py'
       - 'ssh_relay*.py'
@@ -30,6 +31,7 @@ jobs:
         shell: pwsh
         env:
           SSH_RELAY_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RELAY_WINDOWS_JOB_PROBE: "1"
         run: ./tests/ci/windows_ssh_target.ps1
   native-reconnect:
     name: Восстановление поверх системного OpenSSH
