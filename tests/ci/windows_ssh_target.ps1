@@ -70,6 +70,7 @@ try {
     $env:RELAY_TEST_TARGET_ACCOUNT = $account
     $env:RELAY_TEST_TARGET_PASSWORD = $password
     $env:RELAY_TEST_TARGET_HOSTKEY = "$key.pub"
+    $env:PYTHONIOENCODING = "utf-8"
     python tests/ci/windows_ssh_target.py
     if ($LASTEXITCODE -ne 0) { throw 'Приёмка Windows OpenSSH Server завершилась ошибкой' }
 } catch {
