@@ -19,6 +19,8 @@ $stoppedOriginal = $false
 $startTime = Get-Date
 $taskName = 'SshRelay60-' + [guid]::NewGuid().ToString('N')
 $installedTask = $false
+$taskLog = 'Microsoft-Windows-TaskScheduler/Operational'
+$restoreTaskLog = $false
 try {
     $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
     $listener.Start()
@@ -74,6 +76,11 @@ try {
     $env:RELAY_TEST_TARGET_HOSTKEY = "$key.pub"
     $env:PYTHONIOENCODING = "utf-8"
     if ($env:RELAY_WINDOWS_JOB_PROBE -eq '1') {
+        if (!(Get-WinEvent -ListLog $taskLog).IsEnabled) {
+            & wevtutil sl $taskLog /e:true
+            if ($LASTEXITCODE -ne 0) { throw 'Не удалось включить журнал Планировщика' }
+            $restoreTaskLog = $true
+        }
         $jobRoot = Join-Path $root 'scheduled-worker'
         $spool = Join-Path $jobRoot 'spool'
         New-Item -ItemType Directory -Path $spool | Out-Null
@@ -93,11 +100,12 @@ try {
         $powershell = Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
         $arguments = '-NoProfile -NonInteractive -File "' + $worker + '" -Spool "' + $spool + '"'
         $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments
-        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 4)
-        Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings `
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 4) `
+            -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+        $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(12)
+        Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -Trigger $trigger `
             -User "$env:COMPUTERNAME\$account" -Password $password -RunLevel Limited | Out-Null
         $installedTask = $true
-        Start-ScheduledTask -TaskName $taskName
         $env:RELAY_WINDOWS_JOB_SPOOL = $spool
         $env:RELAY_WINDOWS_JOB_SID = $sid
     }
@@ -106,6 +114,8 @@ try {
 } catch {
     if ($installedTask) {
         Get-ScheduledTaskInfo -TaskName $taskName | Select-Object LastRunTime, LastTaskResult
+        Get-WinEvent -FilterHashtable @{LogName = $taskLog; StartTime = $startTime} -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -like "*$taskName*" } | Select-Object -First 12 Id, Message | Format-List
     }
     Get-WinEvent -FilterHashtable @{LogName = 'OpenSSH/Operational'; StartTime = $startTime} -MaxEvents 15 -ErrorAction SilentlyContinue |
         Select-Object -ExpandProperty Message
@@ -115,6 +125,7 @@ try {
         Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
     }
+    if ($restoreTaskLog) { & wevtutil sl $taskLog /e:false }
     if ($createdService -or $configuredService) { Stop-Service sshd -ErrorAction SilentlyContinue }
     if ($createdService) { Remove-Service sshd }
     if ($configuredService) {
