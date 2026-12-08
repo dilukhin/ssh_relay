@@ -38,6 +38,7 @@ try {
         "Port $port"
         'ListenAddress 127.0.0.1'
         ('HostKey "' + $key.Replace('\', '/') + '"')
+        'LogLevel VERBOSE'
         'PasswordAuthentication yes'
         'PubkeyAuthentication no'
         "AllowUsers $account"

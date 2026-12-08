@@ -46,6 +46,20 @@ def verify_route(root, port):
     via_hosts = root / "via_hosts"
     target_hosts = root / "target_hosts"
     target_hosts.write_text(f"{TARGET} {algorithm} {encoded}\n", encoding="ascii")
+    # Первый вход создаёт профиль новой учётной записи. Проверяем, что
+    # штатная служба готова выполнить команду даже без обратного маршрута.
+    direct_hosts = root / "direct_hosts"
+    direct_hosts.write_text(f"[127.0.0.1]:{port} {algorithm} {encoded}\n", encoding="ascii")
+    with paramiko.SSHClient() as direct:
+        direct.load_system_host_keys(str(direct_hosts))
+        direct.connect("127.0.0.1", port=port, username=os.environ["RELAY_TEST_TARGET_ACCOUNT"],
+                       password=os.environ["RELAY_TEST_TARGET_PASSWORD"], look_for_keys=False,
+                       allow_agent=False, timeout=10)
+        _, stdout, stderr = direct.exec_command("cmd.exe /d /c echo ssh-relay-ready", timeout=60)
+        output = stdout.read()
+        assert stdout.channel.recv_exit_status() == 0, stderr.read()
+        assert b"ssh-relay-ready" in output, output
+    print("Windows OpenSSH принял контрольную команду после создания профиля.", flush=True)
     via = ReverseSSHFixture(via_key, port)
     state = root / "state"
     env = {**os.environ, "LOCALAPPDATA": str(state), "SSH_RELAY_DIAGNOSTIC_LOG": str(root / "identity.log"),
