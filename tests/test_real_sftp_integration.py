@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -19,7 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ssh_relay_core as core
-from localhost_ssh_server import LoopbackSSHServer
+from localhost_ssh_server import LoopbackSSHServer, _RelayTestServer
+from reverse_ssh_fixture import ReverseSSHFixture
+import ssh_relay_transfers as transfers
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -299,6 +302,211 @@ class RealSFTPIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(0, replaced.returncode, replaced.stdout + replaced.stderr)
         self.assertEqual(b"remote-new", target.read_bytes())
+
+    def configure_exec_server(self, source, *, via=False, fail_chunk=False):
+        """Стенд исполняет только заранее вычисленные чтения одного временного файла."""
+        self.stop_daemon()
+        self.server.sftp_root = None
+        size = source.stat().st_size
+        mtime = int(source.stat().st_mtime)
+        probe = transfers._exec_file_command()
+        commands = {probe}
+        commands.update(transfers._exec_file_command(size, mtime, offset)
+                        for offset in range(0, size, transfers.TRANSFER_CHUNK_SIZE))
+
+        def serve(channel, command):
+            try:
+                channel.settimeout(5)
+                with channel.makefile("rb") as stdin:
+                    name = stdin.read(8192)
+                if command not in commands or name != os.fsencode(source):
+                    channel.send_exit_status(1)
+                    return
+                result = subprocess.run(["/bin/sh", "-c", command], input=name,
+                                        capture_output=True, timeout=5)
+                channel.sendall(result.stdout)
+                channel.sendall_stderr(b"PRIVATE-STDERR-MARKER\n" + result.stderr)
+                channel.send_exit_status(7 if fail_chunk and command != probe else result.returncode)
+            finally:
+                channel.close()
+
+        self.server.execute_command = serve
+        if via:
+            forward = ReverseSSHFixture(paramiko.RSAKey.generate(2048), self.server.port)
+            self.addCleanup(forward.stop)
+            via_hosts = self.root / "via_known_hosts"
+            forward.start(via_hosts)
+            keys = paramiko.HostKeys()
+            keys.add("unique-pc.invalid", self.host_key.get_name(), self.host_key)
+            keys.save(str(self.known_hosts))
+            self.overrides.update(SSH_RELAY_REAL_VIA_PORT=str(forward.port),
+                                  SSH_RELAY_REAL_VIA_FORWARD_PORT=str(forward.forward_port),
+                                  SSH_RELAY_REAL_VIA_KNOWN_HOSTS=str(via_hosts))
+        self.start_daemon()
+
+    def large_download(self, via):
+        source = self.remote_root / "чей-то 'файл \\ $HOME.bin"
+        block = bytes(range(256)) * 4096
+        with source.open("wb") as stream:
+            for _ in range(50):
+                stream.write(block)
+        self.configure_exec_server(source, via=via)
+        target = self.local_root / "result"
+        result = self.run_cli("download", "--name", SESSION_NAME, str(source), str(target), timeout=150)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn("exec-stream (сервер отклонил подсистему SFTP)", result.stdout)
+        self.assertNotIn("PRIVATE-STDERR-MARKER", result.stdout + result.stderr)
+        self.assertEqual(50 * 1024 * 1024, target.stat().st_size)
+
+        def digest(path):
+            checksum = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    checksum.update(chunk)
+            return checksum.digest()
+        self.assertEqual(digest(source), digest(target))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Нужен конечный узел Linux с /proc.")
+    def test_exec_stream_50_mib_direct(self):
+        self.large_download(via=False)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Нужен конечный узел Linux с /proc.")
+    def test_exec_stream_50_mib_via(self):
+        self.large_download(via=True)
+
+    def test_download_rejects_reconnect_between_blocks(self):
+        source = self.remote_root / "source"
+        source.write_bytes(b"data")
+        arguments = {"remote_path": "/source", "overwrite": False, "create_dirs": False}
+        probe = core.request_daemon(
+            self.session, "download",
+            local_path=transfers.encode_transfer_path("result", kind="download", phase="probe", backend="auto"),
+            **arguments,
+        )
+        self.assertTrue(probe["ok"], probe)
+        self.server.drop_all_transports()
+        self.assertTrue(self.server.wait_for_connections(2))
+        self.wait_connected()
+
+        chunk = core.request_daemon(
+            self.session, "download", expected_download_connection=probe["download_connection"],
+            local_path=transfers.encode_transfer_path(
+                "result", kind="download", phase="chunk", backend=probe["backend"],
+                expected_size=probe["total_bytes"], expected_mtime=probe["remote_mtime"], offset=0,
+            ),
+            **arguments,
+        )
+        self.assertFalse(chunk["ok"], chunk)
+        self.assertIn("SSH-соединение изменилось во время скачивания", chunk["protocol_error"])
+
+    def test_sftp_failure_after_acceptance_never_attempts_exec(self):
+        target = self.local_root / "old"
+        target.write_bytes(b"old")
+        result = self.run_cli("download", "--name", SESSION_NAME, "--overwrite", "/missing", str(target))
+        self.assertEqual(1, result.returncode)
+        self.assertEqual([], self.server.commands)
+        self.assertEqual(b"old", target.read_bytes())
+
+    def test_sftp_only_auto_and_forced(self):
+        (self.remote_root / "source").write_bytes(b"sftp-only")
+        with patch.object(_RelayTestServer, "check_channel_exec_request", return_value=False) as denied:
+            for options in ([], ["--backend", "sftp"]):
+                target = self.local_root / ("auto" if not options else "sftp")
+                result = self.run_cli("download", "--name", SESSION_NAME, *options, "/source", str(target))
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertIn("Способ скачивания: sftp", result.stdout)
+                self.assertEqual(b"sftp-only", target.read_bytes())
+            denied.assert_not_called()
+
+    def test_subsystem_timeout_never_attempts_exec(self):
+        def delayed_reply(server, channel, name):
+            time.sleep(0.5)
+            return False
+        target = self.local_root / "old"
+        target.write_bytes(b"old")
+        with patch.object(_RelayTestServer, "check_channel_subsystem_request", delayed_reply):
+            result = self.run_cli("download", "--name", SESSION_NAME, "--idle-timeout", "0.2",
+                                  "--overwrite", "/file", str(target))
+        self.assertEqual(1, result.returncode)
+        self.assertEqual([], self.server.commands)
+        self.assertEqual(b"old", target.read_bytes())
+
+    def test_server_closes_without_subsystem_reply(self):
+        def close_channel(server, channel, name):
+            channel.close()
+            return False
+        with patch.object(_RelayTestServer, "check_channel_subsystem_request", close_channel):
+            result = self.run_cli("download", "--name", SESSION_NAME, "/missing", str(self.local_root / "out"))
+        self.assertEqual(1, result.returncode)
+        self.assertEqual([], self.server.commands)
+
+    def test_sftp_and_exec_denied(self):
+        self.stop_daemon()
+        self.server.sftp_root = None
+        self.start_daemon()
+        target = self.local_root / "out"
+        with patch.object(_RelayTestServer, "check_channel_exec_request", return_value=False) as rejected:
+            forced = self.run_cli("download", "--name", SESSION_NAME, "--backend", "sftp", "/x", str(target))
+            self.assertEqual(1, forced.returncode)
+            rejected.assert_not_called()
+            auto = self.run_cli("download", "--name", SESSION_NAME, "/x", str(target))
+            self.assertEqual(1, auto.returncode)
+            rejected.assert_called_once()
+            self.assertIn("отклонил подсистему SFTP", auto.stderr)
+            self.assertIn("SSH exec", auto.stderr)
+        self.assertFalse(target.exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Нужен конечный узел Linux с /proc.")
+    def test_forced_exec_empty_and_unreadable(self):
+        source = self.remote_root / "empty"
+        source.touch()
+        self.configure_exec_server(source)
+        target = self.local_root / "out"
+        with patch.object(_RelayTestServer, "check_channel_subsystem_request", return_value=False) as subsystem:
+            args = ["download", "--name", SESSION_NAME, "--backend", "exec-stream"]
+            empty = self.run_cli(*args, str(source), str(target))
+            self.assertEqual(0, empty.returncode, empty.stderr)
+            self.assertEqual(b"", target.read_bytes())
+            if os.geteuid() == 0:
+                source.unlink()
+            else:
+                source.chmod(0)
+            failed = self.run_cli(*args, "--overwrite", str(source), str(target))
+            self.assertEqual(1, failed.returncode)
+            subsystem.assert_not_called()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Нужен конечный узел Linux с /proc.")
+    def test_transport_loss_during_chunk_preserves_target(self):
+        source = self.remote_root / "data"
+        source.write_bytes(b"A" * (transfers.TRANSFER_CHUNK_SIZE + 1))
+        self.configure_exec_server(source)
+        serve = self.server.execute_command
+        def interrupt(channel, command):
+            if "skip=1 " in command:
+                channel.get_transport().close()
+                return
+            serve(channel, command)
+        self.server.execute_command = interrupt
+        target = self.local_root / "out"
+        target.write_bytes(b"old")
+        result = self.run_cli("download", "--name", SESSION_NAME, "--overwrite", str(source), str(target))
+        self.assertEqual(1, result.returncode)
+        self.assertEqual(b"old", target.read_bytes())
+        self.assertEqual(3, len(self.server.commands))
+        self.assertEqual(transfers.TRANSFER_CHUNK_SIZE, transfers.local_partial_path(target).stat().st_size)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Нужен конечный узел Linux с /proc.")
+    def test_nonzero_after_data_preserves_target(self):
+        source = self.remote_root / "data"
+        source.write_bytes(b"PRIVATE-PAYLOAD")
+        self.configure_exec_server(source, fail_chunk=True)
+        target = self.local_root / "out"
+        target.write_bytes(b"old")
+        result = self.run_cli("download", "--name", SESSION_NAME, "--overwrite", str(source), str(target))
+        self.assertEqual(1, result.returncode)
+        self.assertIn("код завершения 7", result.stderr)
+        self.assertEqual(b"old", target.read_bytes())
+        self.assertNotIn("PRIVATE-", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

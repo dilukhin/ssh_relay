@@ -2,7 +2,7 @@
 
 `ssh_relay.py` — локальный SSH-relay для коротких неинтерактивных команд, управляемых длительных удалённых задач и контролируемых передач файлов через заранее открытую именованную SSH-сессию.
 
-Пользователь вручную запускает `daemon` и проходит SSH-аутентификацию. После этого CLI-агент, в частности OpenCode, работает только через локальный relay: `exec`/`sudo-exec` для коротких команд, `job` для длительных удалённых процессов и `upload`/`download` для SFTP-передач. Для длительных операций root в кандидате 0.12.0 добавлен отдельный `sudo-job` с наблюдением через systemd. Прямой `ssh` агенту не нужен.
+Пользователь вручную запускает `daemon` и проходит SSH-аутентификацию. После этого CLI-агент, в частности OpenCode, работает только через локальный relay: `exec`/`sudo-exec` для коротких команд, `job` для длительных удалённых процессов и `upload`/`download` для передачи файлов. Для длительных операций root в кандидате 0.12.0 добавлен отдельный `sudo-job` с наблюдением через systemd. Прямой `ssh` агенту не нужен.
 
 Текущая версия: `0.11.0`.
 
@@ -51,7 +51,7 @@ ssh_relay MAJOR.MINOR.PATCH.<8hex>
 * safe `--risky` receipt без полного текста команды, stdout/stderr и session token;
 * `transaction_id`, заранее созданный `receipt_id`, `command_hash` и `receipt_hash` для risky-корреляции;
 * `job start/status/tail/wait/stop/list` для длительных неинтерактивных процессов;
-* `download` и `upload` одного обычного файла через SFTP;
+* `download` и `upload` одного обычного файла через активное соединение;
 * наблюдаемый прогресс длительной передачи без чтения всего файла в память;
 * общий аварийный timeout и отдельный timeout отсутствия прогресса;
 * безопасные `.ssh-relay.part`, которые не выглядят как готовый файл;
@@ -64,9 +64,7 @@ ssh_relay MAJOR.MINOR.PATCH.<8hex>
 
 `job` управляет удалённым процессом. После подтверждённого старта такой процесс может продолжать работать независимо от управляющего SSH-канала. Поэтому сборки, CTest и другие длительные процессы запускаются через `job`.
 
-`upload`/`download` — это SFTP-передача между локальной и удалённой сторонами. Она зависит от SSH/SFTP и **не является `job`**. Для неё relay использует собственную модель прогресса, таймаутов и частичных файлов.
-
-Не превращайте SFTP-передачу в удалённый shell-процесс ради унификации.
+Для передачи файлов relay использует активное SSH-соединение, счётчик прогресса, таймауты и временные файлы. Для загрузки на сервер требуется SFTP.
 
 ## Ограничения
 
@@ -127,7 +125,7 @@ py .\ssh_relay.py job tail [--name NAME] --job JOB [--lines N] [--bytes SIZE]
 py .\ssh_relay.py job wait [--name NAME] --job JOB [--poll-interval SECONDS] [--timeout SECONDS]
 py .\ssh_relay.py job stop [--name NAME] --job JOB [--grace SECONDS] [--force]
 py .\ssh_relay.py job list [--name NAME]
-py .\ssh_relay.py download [--name NAME] [--overwrite] [--create-dirs] [--idle-timeout SECONDS] [--discard-partial] REMOTE_PATH LOCAL_PATH
+py .\ssh_relay.py download [--name NAME] [--backend auto|sftp|exec-stream] [--overwrite] [--create-dirs] [--idle-timeout SECONDS] [--discard-partial] REMOTE_PATH LOCAL_PATH
 py .\ssh_relay.py upload [--name NAME] [--overwrite] [--create-dirs] [--idle-timeout SECONDS] [--discard-partial] LOCAL_PATH REMOTE_PATH
 py .\ssh_relay.py status [--name NAME] [--all]
 py .\ssh_relay.py stop [--name NAME] [--all]
@@ -244,6 +242,24 @@ py .\ssh_relay.py job stop --name prod --job build-app --force
 ```
 
 ## Длительные download/upload
+
+### Скачивание с узла без SFTP
+
+Команда `ssh_relay download --name prod "/tmp/fixture.bin" "./fixture.bin"` сначала запрашивает SFTP.
+Если конечный сервер явно отклонил запрос подсистемы, relay открывает канал exec в том же соединении.
+Это работает и через `--via-host`. Посредник только передаёт данные.
+
+Параметр `--backend sftp` или `--backend exec-stream` выбирает один способ для всего файла.
+Режим `exec-stream` рассчитан на Linux с POSIX shell, `/proc`, `stat -Lc`, `cat` и `dd`
+(включая совместимые утилиты BusyBox). Имя файла передаётся через stdin. Relay читает по одному блоку до 1 МиБ
+из обычного файла, проверяет код завершения каждого чтения и пишет байты в локальный частичный файл.
+При таймауте, обрыве, отказе в доступе или закрытии канала без явного ответа скачивание заканчивается ошибкой.
+Переподключение SSH прерывает скачивание, даже если оно произошло между блоками.
+Сервер может принять запрос SFTP и затем закрыть канал из-за отсутствующей программы sftp-server.
+Для такого Linux-узла можно явно выбрать `--backend exec-stream`.
+
+После обновления до 0.15.0 перезапустите daemon. С daemon 0.8–0.14 клиент продолжает использовать SFTP;
+для явного выбора exec-stream требуется новая версия.
 
 ### Прогресс
 

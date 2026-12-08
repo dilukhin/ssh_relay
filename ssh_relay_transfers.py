@@ -8,12 +8,18 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import base64
+import errno
 import json
 import os
 import posixpath
+import re
 import socket
 import stat
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -70,6 +76,31 @@ def decode_transfer_path(value: str) -> dict[str, Any] | None:
 
 def local_partial_path(target: Path) -> Path:
     return target.with_name(f".{target.name}.ssh-relay.part")
+
+
+def publish_download(partial: Path, target: Path, *, overwrite: bool) -> None:
+    if overwrite:
+        os.replace(partial, target)
+        return
+    if os.name == "nt":
+        os.rename(partial, target)  # На Windows rename отказывается заменять существующий файл.
+        return
+    try:
+        os.link(partial, target)
+    except OSError as exc:
+        if not sys.platform.startswith("linux") or exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+            raise
+        # FAT/exFAT не поддерживают жёсткие ссылки. Linux умеет публиковать
+        # без замены непосредственно через renameat2(..., RENAME_NOREPLACE).
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if not hasattr(libc, "renameat2"):
+            raise
+        if libc.renameat2(-100, os.fsencode(partial), -100, os.fsencode(target), 1):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), target) from exc
+        return
+    partial.unlink()
 
 
 def remote_partial_path(remote_target: str) -> str:
@@ -280,6 +311,129 @@ def _ensure_remote_directory(
             raise core.RelayError(f"Удалённый путь {current} существует, но не является каталогом.")
 
 
+class _SubsystemRejected(Exception):
+    """Конечный сервер ответил SSH_MSG_CHANNEL_FAILURE на запрос sftp."""
+
+
+@contextmanager
+def _download_channel(client: Any, deadline: float):
+    transport = client.get_transport()
+    if transport is None or not transport.is_active() or not transport.is_authenticated():
+        raise _require_core().RelayError("Нет подтверждённого SSH-соединения для скачивания.")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    channel = transport.open_session(timeout=remaining)
+    # settimeout ограничивает чтение, но не ожидание ответа на exec/subsystem.
+    remaining = max(0.001, deadline - time.monotonic())
+    channel.settimeout(remaining)
+    timer = threading.Timer(remaining, channel.close)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield channel
+    finally:
+        timer.cancel()
+        channel.close()
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+
+
+def _request_sftp(channel: Any, *, detect_rejection: bool) -> None:
+    from paramiko.common import MSG_CHANNEL_FAILURE
+
+    # Paramiko превращает и FAILURE, и CLOSE в SSHException("Channel closed.").
+    # Наблюдаем только ответ на единственный запрос этого нового канала.
+    # Таблица класса остаётся общей и неизменной; daemon сериализует операции.
+    transport = channel.get_transport()
+    handlers = getattr(transport, "_channel_handler_table", {})
+    original = handlers.get(MSG_CHANNEL_FAILURE)
+    if not detect_rejection or original is None:
+        channel.invoke_subsystem("sftp")
+        return
+    rejected = threading.Event()
+
+    def observe_failure(recipient: Any, message: Any) -> None:
+        if recipient is channel:
+            rejected.set()
+        original(recipient, message)
+
+    transport._channel_handler_table = {**handlers, MSG_CHANNEL_FAILURE: observe_failure}
+    try:
+        channel.invoke_subsystem("sftp")
+    except Exception as exc:
+        if rejected.is_set() and transport.is_active():
+            raise _SubsystemRejected from exc
+        raise
+    finally:
+        transport._channel_handler_table = handlers
+
+
+def _exec_file_command(size: int | None = None, mtime: int = 0, offset: int = 0) -> str:
+    # Имя файла идёт как данные stdin. Точка сохраняет конечные переводы строки
+    # при подстановке shell. stat и dd работают с одним открытым дескриптором.
+    command = ('p=$(cat && printf .) && p=${p%.} && test -f "$p" && exec 3<"$p" && '
+               'test -f /proc/self/fd/3 && ')
+    file_stat = "stat -Lc '%s %Y' /proc/self/fd/3"
+    if size is None:
+        return command + file_stat
+    return (command + f'test "$({file_stat})" = "{size} {mtime}" && '
+            f'exec dd bs={TRANSFER_CHUNK_SIZE} skip={offset // TRANSFER_CHUNK_SIZE} count=1 <&3')
+
+
+def _exec_file_request(client: Any, path: str, meta: dict[str, Any], max_size: int,
+                       deadline: float) -> dict[str, Any]:
+    core = _require_core()
+    probe = meta["phase"] == "probe"
+    if probe:
+        command = _exec_file_command()
+        limit = 96
+    else:
+        size, mtime, offset = (meta.get(k) for k in ("expected_size", "expected_mtime", "offset"))
+        if (any(type(n) is not int for n in (size, mtime, offset))
+                or not 0 <= offset < size <= max_size or offset % TRANSFER_CHUNK_SIZE):
+            raise core.RelayError("Некорректные параметры блока exec-stream.")
+        limit = min(TRANSFER_CHUNK_SIZE, size - offset)
+        command = _exec_file_command(size, mtime, offset)
+
+    data = bytearray()
+    with _download_channel(client, deadline) as channel:
+        channel.exec_command(command)
+        channel.sendall(path.encode("utf-8"))
+        channel.shutdown_write()
+        while True:
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            if channel.recv_stderr_ready():
+                channel.recv_stderr(32768)
+            if channel.recv_ready():
+                data.extend(channel.recv(65536))
+                if len(data) > limit:
+                    raise core.RelayError("exec-stream: сервер передал больше ожидаемого объёма.")
+                continue
+            if ((channel.eof_received or channel.closed) and channel.exit_status_ready()
+                    and not channel.recv_ready() and not channel.recv_stderr_ready()):
+                break
+            time.sleep(0.005)
+        code = channel.recv_exit_status()
+        if code != 0:
+            raise core.RelayError(f"exec-stream: чтение не подтверждено, код завершения {code}.")
+
+    result = {"ok": True, "backend": "exec-stream", "local_path": meta["local_path"], "remote_path": path}
+    if probe:
+        match = re.fullmatch(rb"([0-9]+) (-?[0-9]+)\n", data)
+        if not match:
+            raise core.RelayError("exec-stream: сервер не подтвердил размер и время изменения файла.")
+        size, mtime = map(int, match.groups())
+        if size > max_size:
+            raise core.RelayError("Размер удалённого файла превышает лимит --download-max-size.")
+    else:
+        if len(data) != limit:
+            raise core.RelayError("exec-stream: удалённый файл оборвался до конца блока.")
+        result.update(chunk_b64=base64.b64encode(data).decode("ascii"), transferred_bytes=offset + len(data))
+    return {**result, "total_bytes": size, "remote_mtime": mtime}
+
+
 def download_remote_file(
     client: Any,
     remote_path: str,
@@ -314,71 +468,118 @@ def download_remote_file(
         raise core.RelayError("Передан пустой путь удалённого файла.")
 
     remote_source = core.normalize_remote_sftp_path(remote_path)
-    try:
-        sftp = client.open_sftp()
-    except Exception as exc:
-        raise core.RelayError("Не удалось открыть SFTP-канал через активную SSH-сессию.") from exc
-
-    try:
-        effective_timeout, _ = _effective_timeout(meta, timeout_seconds)
-        _set_sftp_timeout(sftp, effective_timeout)
-        attrs = _timed_call(meta, timeout_seconds, lambda: _remote_stat_regular(sftp, remote_source))
-        remote_size = int(getattr(attrs, "st_size", 0) or 0)
-        remote_mtime = int(getattr(attrs, "st_mtime", 0) or 0)
-        if remote_size > max_size:
-            raise core.RelayError(
-                f"Размер удалённого файла {core.format_bytes(remote_size)} превышает лимит "
-                f"{core.format_bytes(max_size)}. Перезапустите daemon с большим --download-max-size, если это безопасно."
-            )
-
-        base_result = {
-            "ok": True,
-            "remote_path": remote_source,
-            "local_path": meta["local_path"],
-            "total_bytes": remote_size,
-            "remote_mtime": remote_mtime,
-        }
-        if phase == "probe":
-            return base_result
-
-        expected_size = meta.get("expected_size")
-        expected_mtime = meta.get("expected_mtime")
-        if not isinstance(expected_size, int) or expected_size != remote_size:
-            raise core.RelayError("Удалённый файл изменился во время скачивания: изменился размер.")
-        if isinstance(expected_mtime, int) and expected_mtime != 0 and remote_mtime != expected_mtime:
-            raise core.RelayError("Удалённый файл изменился во время скачивания: изменилось время модификации.")
-
-        offset = meta.get("offset")
-        if not isinstance(offset, int) or offset < 0 or offset > remote_size:
-            raise core.RelayError("Некорректное смещение чанка скачивания.")
-        if offset == remote_size:
-            return {**base_result, "chunk_b64": "", "transferred_bytes": offset}
-
-        read_size = min(TRANSFER_CHUNK_SIZE, remote_size - offset)
-        remote_file = None
+    backend = meta.get("backend")
+    if backend is None:
+        # Клиент до 0.15 не фиксирует способ передачи между запросами.
         try:
-            remote_file = _timed_call(meta, timeout_seconds, lambda: sftp.open(remote_source, "rb"))
-            remote_file.seek(offset)
-            chunk = _timed_call(meta, timeout_seconds, lambda: remote_file.read(read_size))
-        except core.RelayError:
-            raise
-        except OSError as exc:
-            raise core.RelayError(f"Ошибка при скачивании файла: {exc}") from exc
+            sftp = client.open_sftp()
+        except Exception as exc:
+            raise core.RelayError("Не удалось открыть SFTP-канал через активную SSH-сессию.") from exc
+        try:
+            return _sftp_download(sftp, remote_source, meta, max_size, timeout_seconds)
         finally:
-            if remote_file is not None:
-                try:
-                    remote_file.close()
-                except (AttributeError, OSError):
-                    pass
-        if not chunk:
-            raise core.RelayError("Удалённый файл перестал отдавать данные до ожидаемого конца.")
-        return {
-            **base_result,
-            "chunk_b64": base64.b64encode(chunk).decode("ascii"),
-            "transferred_bytes": offset + len(chunk),
-        }
+            sftp.close()
+
+    if backend not in ("auto", "exec-stream", "sftp") or (backend == "auto" and phase != "probe"):
+        raise core.RelayError("Некорректный способ скачивания.")
+    if "\x00" in remote_source:
+        raise core.RelayError("Имя удалённого файла содержит нулевой байт.")
+    timeout, _ = _effective_timeout(meta, timeout_seconds)
+    deadline = time.monotonic() + timeout
+
+    def transfer() -> dict[str, Any]:
+        rejected = False
+        if backend != "exec-stream":
+            import paramiko
+            try:
+                with _download_channel(client, deadline) as channel:
+                    _request_sftp(channel, detect_rejection=backend == "auto")
+                    with paramiko.SFTPClient(channel) as sftp:
+                        return _sftp_download(sftp, remote_source, meta, max_size, timeout_seconds)
+            except _SubsystemRejected:
+                rejected = True
+            except core.RelayError as exc:
+                raise core.RelayError(f"Способ sftp: {exc}") from exc
+            except (EOFError, paramiko.SSHException) as exc:
+                raise core.RelayError("SFTP: канал закрыт или подсистема недоступна.") from exc
+        try:
+            result = _exec_file_request(client, remote_path, meta, max_size, deadline)
+        except TimeoutError:
+            raise
+        except Exception as exc:
+            prefix = "Сервер отклонил подсистему SFTP. " if rejected else ""
+            detail = str(exc) if isinstance(exc, core.RelayError) else "Сервер не подтвердил запрос SSH exec."
+            raise core.RelayError(f"{prefix}Способ exec-stream: {detail}") from exc
+        return {**result, "sftp_rejected": rejected}
+
+    return _timed_call(meta, timeout_seconds, transfer)
+
+
+def _sftp_download(sftp: Any, remote_source: str, meta: dict[str, Any],
+                   max_size: int, timeout_seconds: int) -> dict[str, Any]:
+    core = _require_core()
+    effective_timeout, _ = _effective_timeout(meta, timeout_seconds)
+    _set_sftp_timeout(sftp, effective_timeout)
+    attrs = _timed_call(meta, timeout_seconds, lambda: _remote_stat_regular(sftp, remote_source))
+    remote_size = int(getattr(attrs, "st_size", 0) or 0)
+    remote_mtime = int(getattr(attrs, "st_mtime", 0) or 0)
+    if remote_size > max_size:
+        raise core.RelayError(
+            f"Размер удалённого файла {core.format_bytes(remote_size)} превышает лимит "
+            f"{core.format_bytes(max_size)}. Перезапустите daemon с большим --download-max-size, если это безопасно."
+        )
+
+    base_result = {
+        "ok": True,
+        "backend": "sftp",
+        "remote_path": remote_source,
+        "local_path": meta["local_path"],
+        "total_bytes": remote_size,
+        "remote_mtime": remote_mtime,
+    }
+    if meta["phase"] == "probe":
+        if remote_size == 0:
+            # Для пустого файла не будет запроса блока. Проверяем право чтения сейчас.
+            with _timed_call(meta, timeout_seconds, lambda: sftp.open(remote_source, "rb")):
+                pass
+        return base_result
+
+    expected_size = meta.get("expected_size")
+    expected_mtime = meta.get("expected_mtime")
+    if not isinstance(expected_size, int) or expected_size != remote_size:
+        raise core.RelayError("Удалённый файл изменился во время скачивания: изменился размер.")
+    if isinstance(expected_mtime, int) and expected_mtime != 0 and remote_mtime != expected_mtime:
+        raise core.RelayError("Удалённый файл изменился во время скачивания: изменилось время модификации.")
+
+    offset = meta.get("offset")
+    if not isinstance(offset, int) or offset < 0 or offset > remote_size:
+        raise core.RelayError("Некорректное смещение чанка скачивания.")
+    if offset == remote_size:
+        return {**base_result, "chunk_b64": "", "transferred_bytes": offset}
+
+    read_size = min(TRANSFER_CHUNK_SIZE, remote_size - offset)
+    remote_file = None
+    try:
+        remote_file = _timed_call(meta, timeout_seconds, lambda: sftp.open(remote_source, "rb"))
+        remote_file.seek(offset)
+        chunk = _timed_call(meta, timeout_seconds, lambda: remote_file.read(read_size))
+    except core.RelayError:
+        raise
+    except OSError as exc:
+        raise core.RelayError(f"Ошибка при скачивании файла: {exc}") from exc
     finally:
-        sftp.close()
+        if remote_file is not None:
+            try:
+                remote_file.close()
+            except (AttributeError, OSError):
+                pass
+    if not chunk:
+        raise core.RelayError("Удалённый файл перестал отдавать данные до ожидаемого конца.")
+    return {
+        **base_result,
+        "chunk_b64": base64.b64encode(chunk).decode("ascii"),
+        "transferred_bytes": offset + len(chunk),
+    }
 
 
 def upload_file_content(

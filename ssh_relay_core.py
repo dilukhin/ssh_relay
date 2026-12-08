@@ -1450,9 +1450,19 @@ def daemon(args: argparse.Namespace) -> int:
                     if not isinstance(overwrite, bool) or not isinstance(create_dirs, bool):
                         reply({"ok": False, "protocol_error": "Некорректные параметры скачивания."})
                         return
-                    result = run_remote_operation(
-                        "скачивания файла",
-                        lambda active_client: download_remote_file(
+                    expected_connection = request.get("expected_download_connection")
+                    if expected_connection is not None and not isinstance(expected_connection, str):
+                        reply({"ok": False, "protocol_error": "Некорректная привязка скачивания к SSH-соединению."})
+                        return
+
+                    def download_on_connection(active_client: Any) -> dict[str, Any]:
+                        with client_lock:
+                            if active_client is not client:
+                                raise RelayError("SSH-соединение изменилось до начала чтения файла.")
+                            connection = f"{daemon_instance_id}:{connection_generation}"
+                        if expected_connection is not None and connection != expected_connection:
+                            raise RelayError("SSH-соединение изменилось во время скачивания. Проверьте частичный файл.")
+                        result = download_remote_file(
                             active_client,
                             remote_path,
                             local_path,
@@ -1460,8 +1470,10 @@ def daemon(args: argparse.Namespace) -> int:
                             create_dirs=create_dirs,
                             max_size=args.download_max_size,
                             timeout_seconds=args.download_timeout,
-                        ),
-                    )
+                        )
+                        return {**result, "download_connection": connection}
+
+                    result = run_remote_operation("скачивания файла", download_on_connection)
                     reply(result)
                     return
 
