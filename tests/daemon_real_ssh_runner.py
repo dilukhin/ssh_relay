@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -46,6 +47,7 @@ def main() -> int:
         arguments.extend(["--via-host", "127.0.0.1", "--via-port", os.environ["SSH_RELAY_REAL_VIA_PORT"],
                           "--via-user", "via-user", "--via-known-hosts", os.environ["SSH_RELAY_REAL_VIA_KNOWN_HOSTS"],
                           "--via-target-port", os.environ["SSH_RELAY_REAL_VIA_FORWARD_PORT"]])
+    arguments.extend(json.loads(os.environ.get("SSH_RELAY_TEST_PEER_OPTIONS", "[]")))
     args = ssh_relay.build_parser().parse_args(arguments)
     return int(args.handler(args))
 

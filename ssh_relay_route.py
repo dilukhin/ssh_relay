@@ -18,6 +18,8 @@ class Route:
     known_hosts: str | None
     ask_key_passphrase: bool
 
+    expected_sha256: str | None = None
+
     @classmethod
     def from_args(cls, args: Any) -> Route | None:
         host = getattr(args, "via_host", None)
@@ -98,7 +100,8 @@ class Client:
         digest = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode("ascii").rstrip("=")
         return {"schema_version": 1, "remote_host": self.route.host, "remote_port": self.route.port,
                 "remote_user": self.route.user, "host_key_algorithm": key.get_name(),
-                "remote_host_key_sha256": "SHA256:" + digest, "trusted_known_hosts": True}
+                "remote_host_key_sha256": "SHA256:" + digest, "trusted_known_hosts": self.route.expected_sha256 is None,
+                "trust_source": "accepted_fingerprint" if self.route.expected_sha256 else "known_hosts"}
 
     def close(self) -> None:
         # Каждая созданная часть закрывается и при ошибке другой части.
@@ -121,14 +124,22 @@ def open_client(paramiko: Any, route: Route, *, target_host: str, target_port: i
     target = None
     channel = None
     try:
-        if route.known_hosts:
-            intermediary.load_system_host_keys(route.known_hosts)
+        if route.expected_sha256:
+            class PinnedKey(paramiko.MissingHostKeyPolicy):
+                def missing_host_key(self, client, hostname, key):
+                    digest = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
+                    if "SHA256:" + digest != route.expected_sha256:
+                        raise ValueError("Ключ резервного VPS расходится с подтверждённым отпечатком.")
+            intermediary.set_missing_host_key_policy(PinnedKey())
         else:
-            intermediary.load_system_host_keys()
-        intermediary.set_missing_host_key_policy(paramiko.RejectPolicy())
+            if route.known_hosts:
+                intermediary.load_system_host_keys(route.known_hosts)
+            else:
+                intermediary.load_system_host_keys()
+            intermediary.set_missing_host_key_policy(paramiko.RejectPolicy())
         intermediary.connect(route.host, port=route.port, username=route.user,
                              key_filename=via_identity, password=via_password, passphrase=via_passphrase,
-                             look_for_keys=False, allow_agent=False, timeout=10)
+                             look_for_keys=False, allow_agent=False, timeout=10, banner_timeout=10, auth_timeout=10)
         transport = intermediary.get_transport()
         if transport is None or not transport.is_active() or not transport.is_authenticated():
             raise ValueError("SSH-соединение с посредником не подтверждено.")
@@ -148,7 +159,7 @@ def open_client(paramiko: Any, route: Route, *, target_host: str, target_port: i
         # весь SSH handshake идёт по явно созданному каналу посредника.
         target.connect(target_host, port=target_port, username=target_user, sock=channel,
                        key_filename=target_identity, password=target_password, passphrase=target_passphrase,
-                       look_for_keys=False, allow_agent=False, timeout=10)
+                       look_for_keys=False, allow_agent=False, timeout=10, banner_timeout=10, auth_timeout=10)
         target_transport = target.get_transport()
         if target_transport is None or not target_transport.is_active() or not target_transport.is_authenticated():
             raise ValueError("SSH-соединение с конечным узлом не подтверждено.")
