@@ -47,14 +47,29 @@ def probe_windows_job(cli, via, generation):
         command = base64.b64encode(text.encode("utf-16le")).decode("ascii")
         return cli("exec", f"powershell.exe -NoProfile -NonInteractive -EncodedCommand {command}")
 
-    try:
-        start = json.loads(invoke("start"))
-        if not start["started"]:
-            print(json.dumps({"windows_job_probe": start}, ensure_ascii=False))
-            return
+    def observe():
+        deadline = time.monotonic() + 12
+        while True:
+            outcome = json.loads(invoke("observe"))
+            if outcome["process_receipt"] == "exit=7" or time.monotonic() >= deadline:
+                return outcome
+            time.sleep(0.25)
 
+    try:
+        control_start = json.loads(invoke("start"))
+        if not control_start["started"]:
+            print(json.dumps({"windows_job_probe": control_start}, ensure_ascii=False))
+            return
+        control = observe()
+        if control["process_receipt"] != "exit=7":
+            print(json.dumps({"windows_job_probe": control_start, "without_disconnect": control},
+                             ensure_ascii=False), flush=True)
+            return
+        invoke("cleanup")
+
+        start = json.loads(invoke("start"))
+        assert start["started"] and start["method"] == control_start["method"], (control_start, start)
         via.drop_relay_connections()
-        # Дождаться подтверждённого нового SSH-соединения до чтения результата.
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             try:
@@ -67,14 +82,8 @@ def probe_windows_job(cli, via, generation):
         else:
             raise RuntimeError("SSH-сеанс после прерывания не восстановился.")
 
-        deadline = time.monotonic() + 18
-        while time.monotonic() < deadline:
-            outcome = json.loads(invoke("observe"))
-            if outcome["process_receipt"] and (start["method"] != "S4U" or outcome["state"] != 4):
-                break
-            time.sleep(0.25)
-        print(json.dumps({"windows_job_probe": start, "after_reconnect": outcome},
-                         ensure_ascii=False), flush=True)
+        print(json.dumps({"windows_job_probe": start, "without_disconnect": control,
+                          "after_reconnect": observe()}, ensure_ascii=False), flush=True)
     finally:
         invoke("cleanup")
 
