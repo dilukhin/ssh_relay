@@ -21,6 +21,22 @@ $taskName = 'SshRelay60-' + [guid]::NewGuid().ToString('N')
 $installedTask = $false
 $taskLog = 'Microsoft-Windows-TaskScheduler/Operational'
 $restoreTaskLog = $false
+$restoreBatchLogon = $false
+
+function Set-TestBatchLogon($members) {
+    $inf = Join-Path $root 'batch-logon.inf'
+    @(
+        '[Unicode]'
+        'Unicode=yes'
+        '[Version]'
+        'signature="$CHICAGO$"'
+        'Revision=1'
+        '[Privilege Rights]'
+        "SeBatchLogonRight = $members"
+    ) | Set-Content -LiteralPath $inf -Encoding unicode
+    & secedit /configure /db (Join-Path $root 'batch-logon.sdb') /cfg $inf /overwrite /areas USER_RIGHTS /quiet
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось настроить право пакетного входа Windows' }
+}
 try {
     $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
     $listener.Start()
@@ -81,6 +97,16 @@ try {
             if ($LASTEXITCODE -ne 0) { throw 'Не удалось включить журнал Планировщика' }
             $restoreTaskLog = $true
         }
+        # Меняется только право пакетного входа одноразовой учётной записи.
+        $policy = Join-Path $root 'user-rights.inf'
+        & secedit /export /cfg $policy /areas USER_RIGHTS /quiet
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось прочитать исходные права пользователей' }
+        $batchLine = Get-Content -LiteralPath $policy | Where-Object { $_ -match '^SeBatchLogonRight\s*=' }
+        $originalBatch = if ($batchLine) { ($batchLine -split '=', 2)[1].Trim() } else { '' }
+        $batchMembers = @($originalBatch, "*$sid") | Where-Object { $_ }
+        Set-TestBatchLogon ($batchMembers -join ',')
+        $restoreBatchLogon = $true
+
         $jobRoot = Join-Path $root 'scheduled-worker'
         $spool = Join-Path $jobRoot 'spool'
         New-Item -ItemType Directory -Path $spool | Out-Null
@@ -103,8 +129,9 @@ try {
         $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 4) `
             -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
         $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(12)
+        $runAs = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$account" -LogonType S4U -RunLevel Limited
         Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -Trigger $trigger `
-            -User "$env:COMPUTERNAME\$account" -Password $password -RunLevel Limited | Out-Null
+            -Principal $runAs | Out-Null
         $installedTask = $true
         $env:RELAY_WINDOWS_JOB_SPOOL = $spool
         $env:RELAY_WINDOWS_JOB_SID = $sid
@@ -125,6 +152,7 @@ try {
         Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
     }
+    if ($restoreBatchLogon) { Set-TestBatchLogon $originalBatch }
     if ($restoreTaskLog) { & wevtutil sl $taskLog /e:false }
     if ($createdService -or $configuredService) { Stop-Service sshd -ErrorAction SilentlyContinue }
     if ($createdService) { Remove-Service sshd }
