@@ -79,6 +79,21 @@ class PeerPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "добавлен B"):
             self.exchange([self.b])
 
+    def test_old_manual_alias_remains_usable(self):
+        self.primary.host = "my_local_vps"
+        self.exchange(None)
+
+    def test_revoked_candidate_during_connection_is_rejected(self):
+        self.args.peer_login = [["b.example", "22", "local-user", "local-key"]]
+        manager = self.exchange([self.b], "accept")
+        candidate = dict(manager.candidates())["peer:B"]
+        self.exchange([], "accept")
+        connecting = SimpleNamespace(route=candidate, intermediary_identity=lambda: {
+            "remote_host_key_sha256": self.b["sha256"]})
+        with patch.object(peers, "read_offer", return_value=[self.b]), self.assertRaisesRegex(ValueError, "Разрешение"):
+            manager.connected(connecting, "peer:B")
+        self.exchange([])
+
     def test_invalid_offer_and_read_failure_preserve_state(self):
         p = self.exchange([self.a], "accept")
         for raw in [b"", b'{"version":1,"version":1,"routes":[]}', b'x'*65537,

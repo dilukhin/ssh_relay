@@ -100,7 +100,7 @@ def describe_changes(old, new):
             parts.append(f"удалён {name} ({display(before[name])})")
         else:
             parts.append(f"изменён {name} ({display(before[name])} → {display(after[name])})")
-    return ", ".join(parts) or "изменился порядок маршрутов"
+    return ", ".join(parts) or "изменился порядок маршрутов: " + ", ".join(after)
 
 
 class PeerRoutes:
@@ -114,7 +114,10 @@ class PeerRoutes:
         for host, port, user, key in getattr(args, "peer_login", None) or []:
             if not port.isdecimal() or not 0 < int(port) < 65536 or not user or not key:
                 raise ValueError("Для --peer-login нужны адрес, порт, пользователь и ключ.")
-            self.logins[endpoint(host, int(port))] = user, str(Path(key).expanduser())
+            address = endpoint(host, int(port))
+            if address in self.logins:
+                raise ValueError(f"Данные входа для {address} заданы дважды.")
+            self.logins[address] = user, str(Path(key).expanduser())
         self.target = json.dumps([args.host, args.port, args.user])
         folder.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.path = folder / "peer-routes.sqlite3"
@@ -148,7 +151,21 @@ class PeerRoutes:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             routes, history, _ = self.snapshot(db)
-            addr = endpoint(client.route.host, client.route.port)
+            # Ручной --via-host допускает в том числе локальные SSH-имена,
+            # которые нельзя поместить в объявление v1.
+            try:
+                addr = endpoint(client.route.host, client.route.port)
+            except ValueError:
+                if choice != "primary":
+                    raise
+                addr = "manual:" + client.route.host + ":" + str(client.route.port)
+            if choice != "primary" and not any(
+                choice == "peer:" + r["id"] and endpoint(r["host"], r["port"]) == addr
+                and r["sha256"] == client.route.expected_sha256
+                and (r["forward_host"], r["forward_port"]) == (client.route.target_host, client.route.target_port)
+                for r in routes
+            ):
+                raise ValueError("Разрешение на выбранный маршрут изменилось во время подключения.")
             actual = identity["remote_host_key_sha256"]
             history.setdefault(addr, actual)
             if offer is not None and self.mode != "ignore":
