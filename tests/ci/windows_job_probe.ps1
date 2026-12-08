@@ -60,11 +60,14 @@ try {
             s4u_error = $taskError
         } | ConvertTo-Json -Compress
     } catch {
+        $wmiError = $_.Exception.Message
+        $process = Start-Process -FilePath $program -ArgumentList $arguments -WindowStyle Hidden -PassThru
         @{
-            method = 'Win32_Process'
-            started = $false
+            method = 'Start-Process'
+            started = $true
+            process_id = $process.Id
             s4u_error = $taskError
-            wmi_error = $_.Exception.Message
+            wmi_error = $wmiError
         } | ConvertTo-Json -Compress
     }
     exit 0

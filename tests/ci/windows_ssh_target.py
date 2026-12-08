@@ -40,7 +40,8 @@ def wait_server(port):
 
 
 def probe_windows_job(cli, via, generation):
-    script = Path(__file__).with_name("windows_job_probe.ps1").read_text(encoding="utf-8")
+    lines = Path(__file__).with_name("windows_job_probe.ps1").read_text(encoding="utf-8").splitlines()
+    script = "\n".join(line.strip() for line in lines if not line.lstrip().startswith("#"))
     def invoke(mode):
         text = f"$Mode = '{mode}'\n" + script
         command = base64.b64encode(text.encode("utf-16le")).decode("ascii")
