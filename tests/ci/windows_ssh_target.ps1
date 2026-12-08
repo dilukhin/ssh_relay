@@ -129,9 +129,8 @@ try {
         $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 4) `
             -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
         $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(12)
-        $runAs = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$account" -LogonType S4U -RunLevel Limited
         Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -Trigger $trigger `
-            -Principal $runAs | Out-Null
+            -User "$env:COMPUTERNAME\$account" -Password $password -RunLevel Limited | Out-Null
         $installedTask = $true
         $env:RELAY_WINDOWS_JOB_SPOOL = $spool
         $env:RELAY_WINDOWS_JOB_SID = $sid

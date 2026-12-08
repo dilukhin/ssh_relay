@@ -27,7 +27,8 @@ foreach ($name in 'ok', 'fail') {
     $delay = if ($name -eq 'ok') { 0 } else { 12 }
     Write-Receipt $name @{ state = 'running'; sid = $identity.User.Value }
     $code = '$ErrorActionPreference = "Stop"; Start-Sleep -Seconds ' + $delay + '; exit ' + $expected
-    & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -Command $code
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
+    & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -EncodedCommand $encoded
     $exitCode = $LASTEXITCODE
     Write-Receipt $name @{ state = 'completed'; sid = $identity.User.Value; exit_code = $exitCode }
 }
