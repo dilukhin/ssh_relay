@@ -369,6 +369,24 @@ def _request_sftp(channel: Any, *, detect_rejection: bool) -> None:
         transport._channel_handler_table = handlers
 
 
+def read_optional_sftp_file(client: Any, path: str, limit: int) -> bytes | None:
+    """Читает небольшой файл. Только ENOENT и явный отказ подсистемы означают отсутствие."""
+    import paramiko
+
+    try:
+        with _download_channel(client, time.monotonic() + 10) as channel:
+            _request_sftp(channel, detect_rejection=True)
+            with paramiko.SFTPClient(channel) as sftp:
+                try:
+                    stream = sftp.open(path, "rb")
+                except FileNotFoundError:
+                    return None
+                with stream:
+                    return stream.read(limit + 1)
+    except _SubsystemRejected:
+        return None
+
+
 def _exec_file_command(size: int | None = None, mtime: int = 0, offset: int = 0) -> str:
     # Имя файла идёт как данные stdin. Точка сохраняет конечные переводы строки
     # при подстановке shell. stat и dd работают с одним открытым дескриптором.

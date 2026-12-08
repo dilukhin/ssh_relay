@@ -15,7 +15,9 @@ ssh_relay.py — локальный SSH-relay для выполнения неи
 __version__ = "0.6.0"
 
 import argparse
+import sqlite3
 import ssh_relay_route as relay_route
+from ssh_relay_peer_routes import PeerRoutes
 import ssh_relay_verified_identity as verified_identity_contract
 import ssh_relay_sudo_jobs as sudo_jobs_contract
 import hashlib
@@ -870,6 +872,13 @@ def start_detached_daemon(args: argparse.Namespace) -> int:
             if value is not None:
                 command.extend(["--" + name.replace("_", "-"), str(value)])
 
+    if getattr(args, "peer_routes", None):
+        command.extend(["--peer-routes", args.peer_routes])
+    for profile in getattr(args, "peer_login", None) or []:
+        command.extend(["--peer-login", *profile])
+    for confirmation in getattr(args, "confirm_peer_key", None) or []:
+        command.extend(["--confirm-peer-key", *confirmation])
+
     log_path = Path(args.detach_log).expanduser() if args.detach_log else state_directory() / f"{session_name}.daemon.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("ab") as log:
@@ -919,6 +928,9 @@ def daemon(args: argparse.Namespace) -> int:
         route = relay_route.Route.from_args(args)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
+        return 2
+    if route is None and any(getattr(args, name, None) for name in ("peer_routes", "peer_login", "confirm_peer_key")):
+        print("Параметры резервных VPS требуют --via-host.", file=sys.stderr)
         return 2
     if getattr(args, "enable_sudo_jobs", False) and not args.enable_sudo:
         print("--enable-sudo-jobs требует --enable-sudo.", file=sys.stderr)
@@ -978,16 +990,37 @@ def daemon(args: argparse.Namespace) -> int:
         else:
             via_password = getpass.getpass(f"SSH-пароль посредника {route.user}@{route.host}: ")
 
+    try:
+        peers = PeerRoutes(args, state_directory(), route) if route else None
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        print(f"Не удалось прочитать параметры резервных VPS: {exc}", file=sys.stderr)
+        return 2
+
     def open_ssh_client() -> Any:
-        """Открывает проверенное SSH-соединение, пригодное для последующего reconnect."""
-        if route is not None:
-            return relay_route.open_client(
-                paramiko, route, target_host=args.host, target_port=args.port,
-                target_user=args.user, target_known_hosts=args.known_hosts,
-                target_identity=identity_file, target_password=password, target_passphrase=passphrase,
-                via_identity=via_identity, via_password=via_password, via_passphrase=via_passphrase,
-                keepalive=SSH_KEEPALIVE_INTERVAL,
-            )
+        """Проверяет доступные пути, прежде чем передать SSH-соединение исполнителю."""
+        if peers is not None:
+            errors = []
+            for choice, candidate in peers.candidates():
+                primary = choice == "primary"
+                try:
+                    connected = relay_route.open_client(
+                        paramiko, candidate, target_host=args.host, target_port=args.port,
+                        target_user=args.user, target_known_hosts=args.known_hosts,
+                        target_identity=identity_file, target_password=password, target_passphrase=passphrase,
+                        via_identity=via_identity if primary else candidate.identity_file,
+                        via_password=via_password if primary else None,
+                        via_passphrase=via_passphrase if primary else None, keepalive=SSH_KEEPALIVE_INTERVAL,
+                    )
+                except Exception as exc:
+                    errors.append(f"{candidate.host}:{candidate.port} ({exc})")
+                    continue
+                try:
+                    peers.connected(connected, choice)
+                except Exception:
+                    connected.close()
+                    raise
+                return connected
+            raise RelayError("Недоступен SSH-маршрут через обратный порт: " + "; ".join(errors))
         new_client = paramiko.SSHClient()
         try:
             if args.known_hosts:
@@ -1089,7 +1122,7 @@ def daemon(args: argparse.Namespace) -> int:
         "reconnect_wait": DEFAULT_RECONNECT_WAIT,
     }
     if route is not None:
-        session["ssh_route"] = route.public()
+        session["ssh_route"] = client.route.public()
     try:
         session_path = write_session(session_name, session)
     except OSError as exc:
@@ -1396,7 +1429,7 @@ def daemon(args: argparse.Namespace) -> int:
                         "name": session_name,
                         "verified_identity_schema_version": verified_identity_contract.SCHEMA_VERSION,
                         "verified_identity": observed,
-                        **({"ssh_route": route.public(),
+                        **({"ssh_route": candidate.route.public() if candidate else session["ssh_route"],
                             "verified_intermediate_identity": candidate.intermediary_identity() if observed else None}
                            if route is not None else {}),
                     })
@@ -2012,6 +2045,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--known-hosts",
         help="Путь к проверенному файлу known_hosts; по умолчанию используется ~/.ssh/known_hosts.",
     )
+    daemon_parser.add_argument("--peer-routes", choices=("accept", "ignore"),
+                               help="Принять или пропустить предложение резервных VPS конечного ПК.")
+    daemon_parser.add_argument("--peer-login", nargs=4, action="append", metavar=("HOST", "PORT", "USER", "KEY"),
+                               help="Местные данные входа для конкретного резервного VPS. Допускается повторение.")
+    daemon_parser.add_argument("--confirm-peer-key", nargs=3, action="append", metavar=("ID", "OLD", "NEW"),
+                               help="Подтвердить замену указанного отпечатка VPS на новый вместе с accept.")
     daemon_parser.add_argument("--via-host", help="SSH-посредник, через который открыт обратный порт конечного узла.")
     daemon_parser.add_argument("--via-port", type=parse_port, help="SSH-порт посредника, по умолчанию 22.")
     daemon_parser.add_argument("--via-user", help="Отдельный SSH-пользователь посредника.")

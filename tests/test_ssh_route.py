@@ -215,6 +215,79 @@ if paramiko is not None:
             self.start_daemon()
             self.assertTrue(self.exec("test:real-success")["ok"])
 
+        def test_offer_requires_decision_before_remote_commands(self):
+            path = self.remote_root / ".tunnelctl-peer-routes-v1.json"
+            record = {"id": "B", "host": "backup.example", "port": 22, "forward_host": "::1",
+                      "forward_port": 2222, "sha256": "SHA256:" + "A" * 43}
+            path.write_text(json.dumps({"version": 1, "routes": [record]}))
+            process = self.start_daemon(expect_session=False)
+            _, stderr = process.communicate(timeout=10)
+            self.assertEqual(1, process.returncode)
+            self.assertIn("добавлен B", stderr)
+            self.assertEqual([], self.server.commands)
+            self.overrides["SSH_RELAY_TEST_PEER_OPTIONS"] = '["--peer-routes=ignore"]'
+            self.start_daemon()
+            self.assertTrue(self.exec("test:real-success")["ok"])
+
+        def exercise_peer_failover(self, total_loss):
+            provenance = patch.dict(os.environ, {"SSH_RELAY_SOURCE_SHA": os.environ.get("SSH_RELAY_SOURCE_SHA", "a" * 40)})
+            provenance.start()
+            self.addCleanup(provenance.stop)
+            backup_key = paramiko.RSAKey.generate(2048)
+            backup = ReverseSSHFixture(backup_key, self.server.port)
+            backup.start(Path(self.tmp.name) / "backup-known-hosts")
+            self.addCleanup(backup.stop)
+            login_key = paramiko.RSAKey.generate(2048)
+            backup.reverse_key = login_key
+            identity = Path(self.tmp.name) / "backup-identity"
+            login_key.write_private_key_file(str(identity))
+            route_b = {"id": "B", "host": "127.0.0.1", "port": backup.port,
+                       "forward_host": "127.0.0.1", "forward_port": backup.forward_port,
+                       "sha256": "SHA256:" + base64.b64encode(hashlib.sha256(
+                           backup_key.asbytes()).digest()).decode().rstrip("=")}
+            self.remote_root.mkdir(exist_ok=True)
+            offer = self.remote_root / ".tunnelctl-peer-routes-v1.json"
+            offer.write_text(json.dumps({"version": 1, "routes": [route_b]}))
+            self.overrides["SSH_RELAY_TEST_PEER_OPTIONS"] = json.dumps([
+                "--peer-routes=accept", "--peer-login", "127.0.0.1", str(backup.port), "via-user", str(identity)])
+            self.start_daemon()
+            before = self.verified_preflight()
+            original = self.server.execute_command
+
+            def lose_primary(channel, command):
+                if command == "test:peer-lost-result":
+                    if total_loss:
+                        self.forward.stop()
+                    else:
+                        self.forward.listener.close()
+                        self.forward.drop_relay_connections()
+                else:
+                    original(channel, command)
+
+            self.server.execute_command = lose_primary
+            code, lost = self.verified_risky(before, command="test:peer-lost-result")
+            self.assertNotEqual(0, code)
+            self.assertEqual("unknown", lost["operation_status"])
+            self.wait_connected()
+            after = self.status()
+            self.assertEqual(backup.port, after["ssh_route"]["via_port"])
+            self.assertEqual(route_b["sha256"], after["verified_intermediate_identity"]["remote_host_key_sha256"])
+            self.assertGreater(after["verified_identity"]["connection_generation"], before["connection_generation"])
+            if not total_loss:
+                self.assertTrue(self.forward.reverse_client.get_transport().is_active())
+            self.assertTrue(backup.reverse_client.get_transport().is_active())
+            self.assertTrue(self.exec("test:real-success")["ok"])
+            self.assertEqual(1, self.server.commands.count("test:peer-lost-result"))
+            self.stop_daemon()
+            self.start_daemon()
+            self.assertEqual(backup.port, self.status()["ssh_route"]["via_port"])
+
+        def test_peer_failover_operator_loses_primary(self):
+            self.exercise_peer_failover(False)
+
+        def test_peer_failover_complete_primary_loss(self):
+            self.exercise_peer_failover(True)
+
         def test_sftp_over_reverse_ssh(self):
             self.start_daemon()
             # Передача идёт через тот же checked route; target DNS имени .invalid невозможен.
