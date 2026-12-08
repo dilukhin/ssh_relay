@@ -69,7 +69,7 @@ def probe_windows_job(cli, via, generation):
         deadline = time.monotonic() + 18
         while time.monotonic() < deadline:
             outcome = json.loads(invoke("observe"))
-            if outcome["process_receipt"] and (start["method"] != "S4U" or outcome["state"] != "Running"):
+            if outcome["process_receipt"] and (start["method"] != "S4U" or outcome["state"] != 4):
                 break
             time.sleep(0.25)
         print(json.dumps({"windows_job_probe": start, "after_reconnect": outcome},
