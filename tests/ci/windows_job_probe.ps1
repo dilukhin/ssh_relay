@@ -13,9 +13,15 @@ if ($Mode -eq 'cleanup') {
 if ($Mode -eq 'observe') {
     $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
     $receipt = if (Test-Path -LiteralPath $marker) { Get-Content -LiteralPath $marker -Raw }
+    $state = 'absent'
+    $lastResult = $null
+    if ($task) {
+        $state = [string]$task.State
+        $lastResult = (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
+    }
     [pscustomobject]@{
-        state = if ($task) { [string]$task.State } else { 'absent' }
-        last_result = if ($task) { (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult }
+        state = $state
+        last_result = $lastResult
         process_receipt = $receipt
     } | ConvertTo-Json -Compress
     exit 0
@@ -45,7 +51,7 @@ try {
         }
         [pscustomobject]@{
             method = 'Win32_Process'
-            started = $created.ReturnValue -eq 0
+            started = ($created.ReturnValue -eq 0)
             return_value = $created.ReturnValue
             s4u_error = $taskError
         } | ConvertTo-Json -Compress

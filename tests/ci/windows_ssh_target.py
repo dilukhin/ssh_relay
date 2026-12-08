@@ -108,7 +108,7 @@ def verify_route(root, port):
         result = subprocess.run([*CLI, *map(str, args)], env=env, capture_output=True,
                                 text=True, encoding="utf-8", timeout=30)
         if result.returncode != code:
-            raise AssertionError((args, result.returncode, result.stdout, result.stderr))
+            raise AssertionError((args[0], result.returncode, result.stdout, result.stderr))
         return result.stdout
 
     relay = None
