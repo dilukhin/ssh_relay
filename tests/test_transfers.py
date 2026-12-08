@@ -1,10 +1,13 @@
 import base64
+import errno
 import io
 import posixpath
 import stat
+import tempfile
 import time
 import types
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 import sys
 
@@ -183,6 +186,30 @@ def envelope(path, kind, phase, **kwargs):
 
 
 class TransferTests(unittest.TestCase):
+    def test_publish_refuses_file_created_by_another_writer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "result"
+            partial = transfers.local_partial_path(target)
+            target.write_bytes(b"old")
+            partial.write_bytes(b"new")
+            with self.assertRaises(FileExistsError):
+                transfers.publish_download(partial, target, overwrite=False)
+            self.assertEqual(b"old", target.read_bytes())
+            self.assertEqual(b"new", partial.read_bytes())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Проверка Linux renameat2.")
+    def test_publish_without_hardlink_support(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "result"
+            partial = transfers.local_partial_path(target)
+            partial.write_bytes(b"first")
+            with patch("os.link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")):
+                transfers.publish_download(partial, target, overwrite=False)
+                partial.write_bytes(b"second")
+                with self.assertRaises(FileExistsError):
+                    transfers.publish_download(partial, target, overwrite=False)
+            self.assertEqual(b"first", target.read_bytes())
+
     def test_percent_and_speed(self):
         self.assertEqual(transfers.percent(0, 10), 0.0)
         self.assertEqual(transfers.percent(5, 10), 50.0)

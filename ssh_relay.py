@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.14.0"
+__version__ = "0.15.0"
 
 import argparse
 import base64
@@ -406,11 +406,13 @@ def _download_envelope(
     offset: int = 0,
     expected_size: int | None = None,
     expected_mtime: int | None = None,
+    backend: str,
 ) -> str:
     return relay_transfers.encode_transfer_path(
         str(local_path),
         kind="download",
         phase=phase,
+        backend=backend,
         idle_timeout=idle_timeout,
         remaining_timeout=remaining,
         offset=offset,
@@ -425,6 +427,11 @@ def download_cmd(args: argparse.Namespace) -> int:
         session_name = validate_session_name(args.name)  # noqa: F405
         session = read_session(session_name)  # noqa: F405
         _require_transfer_daemon(session)
+        backend = args.backend
+        if _version_tuple(session.get("version")) < (0, 15, 0):
+            if backend == "exec-stream":
+                raise RelayError("Для exec-stream нужен daemon 0.15.0 или новее. Обновите и перезапустите daemon.")
+            backend = "sftp"
         total_timeout = float(session.get("download_timeout", DEFAULT_DOWNLOAD_TIMEOUT))  # noqa: F405
         idle_timeout = float(args.idle_timeout)
         target = Path(args.local_path).expanduser().resolve(strict=False)
@@ -452,12 +459,19 @@ def download_cmd(args: argparse.Namespace) -> int:
             local_path=_download_envelope(
                 target,
                 phase="probe",
+                backend=backend,
                 idle_timeout=idle_timeout,
                 remaining=remaining,
             ),
             overwrite=bool(args.overwrite),
             create_dirs=bool(args.create_dirs),
         )
+        selected = probe.get("backend", "sftp")
+        if selected not in ("sftp", "exec-stream") or (backend != "auto" and selected != backend):
+            raise RelayError("Daemon подтвердил неожиданный способ скачивания.")
+        backend = selected
+        reason = " (сервер отклонил подсистему SFTP)" if probe.get("sftp_rejected") else ""
+        print(f"Способ скачивания: {backend}{reason}", flush=True)
         total_size = int(probe.get("total_bytes", 0))
         remote_mtime = int(probe.get("remote_mtime", 0) or 0)
         partial = relay_transfers.local_partial_path(target)
@@ -486,6 +500,7 @@ def download_cmd(args: argparse.Namespace) -> int:
                     local_path=_download_envelope(
                         target,
                         phase="chunk",
+                        backend=backend,
                         idle_timeout=idle_timeout,
                         remaining=remaining,
                         offset=offset,
@@ -524,6 +539,7 @@ def download_cmd(args: argparse.Namespace) -> int:
             local_path=_download_envelope(
                 target,
                 phase="probe",
+                backend=backend,
                 idle_timeout=idle_timeout,
                 remaining=remaining,
             ),
@@ -538,7 +554,7 @@ def download_cmd(args: argparse.Namespace) -> int:
 
         if target.exists() and not args.overwrite:
             raise RelayError("Локальный файл появился во время скачивания. Финальная замена не выполнена.")  # noqa: F405
-        os.replace(partial, target)
+        relay_transfers.publish_download(partial, target, overwrite=args.overwrite)
         partial = None
         reporter.maybe_print(total_size, total_size, force=True)
         print(f"Скачано: {format_bytes(total_size)}")  # noqa: F405
@@ -791,6 +807,10 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.choices["daemon"].set_defaults(handler=daemon)
 
     download_parser = subparsers.choices["download"]
+    download_parser.add_argument(
+        "--backend", choices=("auto", "sftp", "exec-stream"), default="auto",
+        help="Способ скачивания. auto выбирает exec-stream только при явном отказе подсистемы SFTP.",
+    )
     download_parser.add_argument(
         "--idle-timeout",
         type=parse_positive_float_seconds,
