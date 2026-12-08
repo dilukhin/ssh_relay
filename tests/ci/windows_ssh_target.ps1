@@ -1,0 +1,62 @@
+$ErrorActionPreference = 'Stop'
+$root = Join-Path $env:RUNNER_TEMP 'ssh-relay-native-target'
+$binary = Join-Path $env:WINDIR 'System32/OpenSSH/sshd.exe'
+if (!(Test-Path $binary)) {
+    Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' | Out-Null
+}
+if (!(Test-Path $binary)) { throw 'OpenSSH Server отсутствует' }
+New-Item -ItemType Directory -Path $root | Out-Null
+$account = 'relaytest57'
+$password = 'aB9!' + [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+Write-Output "::add-mask::$password"
+New-LocalUser -Name $account -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
+$sid = (Get-LocalUser -Name $account).SID.Value
+$task = 'ssh-relay-native-target-57'
+$registered = $false
+try {
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+    $listener.Stop()
+    $key = Join-Path $root 'host_ed25519'
+    $PSNativeCommandArgumentPassing = 'Standard'
+    & (Join-Path (Split-Path $binary) 'ssh-keygen.exe') -q -t ed25519 -N '' -f $key
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось создать испытательный ключ узла' }
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    & icacls $key /inheritance:r /grant:r "${identity}:(F)" 'SYSTEM:(F)' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось ограничить доступ к испытательному ключу' }
+
+    $config = Join-Path $root 'sshd_config'
+    @(
+        "Port $port"
+        'ListenAddress 127.0.0.1'
+        ('HostKey "' + $key.Replace('\', '/') + '"')
+        'PasswordAuthentication yes'
+        'PubkeyAuthentication no'
+        "AllowUsers $account"
+        'Subsystem sftp sftp-server.exe'
+    ) | Set-Content -Path $config -Encoding ascii
+
+    $log = Join-Path $root 'sshd.stderr'
+    $action = New-ScheduledTaskAction -Execute $binary -Argument ('-D -E "' + $log + '" -f "' + $config + '"')
+    Register-ScheduledTask -TaskName $task -Action $action -User 'SYSTEM' -RunLevel Highest | Out-Null
+    $registered = $true
+    Start-ScheduledTask -TaskName $task
+    $env:RELAY_TEST_TARGET_PORT = $port
+    $env:RELAY_TEST_TARGET_ACCOUNT = $account
+    $env:RELAY_TEST_TARGET_PASSWORD = $password
+    $env:RELAY_TEST_TARGET_HOSTKEY = "$key.pub"
+    python tests/ci/windows_ssh_target.py
+    if ($LASTEXITCODE -ne 0) {
+        if (Test-Path $log) { Get-Content $log -Tail 15 }
+        throw 'Приёмка Windows OpenSSH Server завершилась ошибкой'
+    }
+} finally {
+    if ($registered) {
+        Stop-ScheduledTask -TaskName $task
+        Unregister-ScheduledTask -TaskName $task -Confirm:$false
+    }
+    Get-CimInstance Win32_UserProfile | Where-Object { $_.SID -eq $sid } | Remove-CimInstance
+    Remove-LocalUser -Name $account
+    Remove-Item -LiteralPath $root -Recurse -Force
+}
