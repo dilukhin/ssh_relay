@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Требуется одноразовый Windows-исполнитель GitHub' }
 $root = Join-Path $env:RUNNER_TEMP 'ssh-relay-native-target'
 $binary = Join-Path $env:WINDIR 'System32/OpenSSH/sshd.exe'
 if (!(Test-Path $binary)) {
@@ -14,6 +15,7 @@ $sid = (Get-LocalUser -Name $account).SID.Value
 $service = Get-CimInstance Win32_Service -Filter "Name='sshd'"
 $createdService = $false
 $configuredService = $false
+$stoppedOriginal = $false
 $startTime = Get-Date
 try {
     $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
@@ -47,7 +49,17 @@ try {
         New-Service -Name sshd -BinaryPathName $serviceCommand -StartupType Manual | Out-Null
         $createdService = $true
     } else {
-        if ($service.State -ne 'Stopped') { throw 'На испытательном узле уже работает служба sshd' }
+        if ($service.State -eq 'Running') {
+            $ports = @(Get-NetTCPConnection -OwningProcess $service.ProcessId -State Listen -ErrorAction SilentlyContinue |
+                Select-Object -ExpandProperty LocalPort -Unique)
+            $active = Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue |
+                Where-Object { $ports -contains $_.LocalPort }
+            if ($active) { throw 'На испытательном узле есть действующие SSH-соединения' }
+            Stop-Service sshd
+            $stoppedOriginal = $true
+        } elseif ($service.State -ne 'Stopped') {
+            throw "Служба sshd в переходном состоянии $($service.State)"
+        }
         $change = Invoke-CimMethod -InputObject $service -MethodName Change -Arguments @{PathName = $serviceCommand}
         if ($change.ReturnValue -ne 0) { throw "Не удалось задать конфигурацию sshd: $($change.ReturnValue)" }
         $configuredService = $true
@@ -68,8 +80,9 @@ try {
     if ($createdService) { Remove-Service sshd }
     if ($configuredService) {
         $restore = Invoke-CimMethod -InputObject $service -MethodName Change -Arguments @{PathName = $service.PathName}
-        if ($restore.ReturnValue -ne 0) { Write-Warning "Не удалось вернуть путь службы sshd: $($restore.ReturnValue)" }
+        if ($restore.ReturnValue -ne 0) { throw "Не удалось вернуть путь службы sshd: $($restore.ReturnValue)" }
     }
+    if ($stoppedOriginal) { Start-Service sshd }
     Get-CimInstance Win32_UserProfile | Where-Object { $_.SID -eq $sid } | Remove-CimInstance
     Remove-LocalUser -Name $account
     Remove-Item -LiteralPath $root -Recurse -Force
