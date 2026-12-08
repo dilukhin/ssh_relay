@@ -11,8 +11,10 @@ $password = 'aB9!' + [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToStrin
 Write-Output "::add-mask::$password"
 New-LocalUser -Name $account -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
 $sid = (Get-LocalUser -Name $account).SID.Value
-$task = 'ssh-relay-native-target-57'
-$registered = $false
+$service = Get-CimInstance Win32_Service -Filter "Name='sshd'"
+$createdService = $false
+$configuredService = $false
+$startTime = Get-Date
 try {
     $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
     $listener.Start()
@@ -40,24 +42,33 @@ try {
         'Subsystem sftp sftp-server.exe'
     ) | Set-Content -Path $config -Encoding ascii
 
-    $log = Join-Path $root 'sshd.stderr'
-    $action = New-ScheduledTaskAction -Execute $binary -Argument ('-D -E "' + $log + '" -f "' + $config + '"')
-    Register-ScheduledTask -TaskName $task -Action $action -User 'SYSTEM' -RunLevel Highest | Out-Null
-    $registered = $true
-    Start-ScheduledTask -TaskName $task
+    $serviceCommand = '"' + $binary + '" -f "' + $config + '"'
+    if ($null -eq $service) {
+        New-Service -Name sshd -BinaryPathName $serviceCommand -StartupType Manual | Out-Null
+        $createdService = $true
+    } else {
+        if ($service.State -ne 'Stopped') { throw 'На испытательном узле уже работает служба sshd' }
+        $change = Invoke-CimMethod -InputObject $service -MethodName Change -Arguments @{PathName = $serviceCommand}
+        if ($change.ReturnValue -ne 0) { throw "Не удалось задать конфигурацию sshd: $($change.ReturnValue)" }
+        $configuredService = $true
+    }
+    Start-Service sshd
     $env:RELAY_TEST_TARGET_PORT = $port
     $env:RELAY_TEST_TARGET_ACCOUNT = $account
     $env:RELAY_TEST_TARGET_PASSWORD = $password
     $env:RELAY_TEST_TARGET_HOSTKEY = "$key.pub"
     python tests/ci/windows_ssh_target.py
-    if ($LASTEXITCODE -ne 0) {
-        if (Test-Path $log) { Get-Content $log -Tail 15 }
-        throw 'Приёмка Windows OpenSSH Server завершилась ошибкой'
-    }
+    if ($LASTEXITCODE -ne 0) { throw 'Приёмка Windows OpenSSH Server завершилась ошибкой' }
+} catch {
+    Get-WinEvent -FilterHashtable @{LogName = 'OpenSSH/Operational'; StartTime = $startTime} -MaxEvents 15 -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty Message
+    throw
 } finally {
-    if ($registered) {
-        Stop-ScheduledTask -TaskName $task
-        Unregister-ScheduledTask -TaskName $task -Confirm:$false
+    if ($createdService -or $configuredService) { Stop-Service sshd -ErrorAction SilentlyContinue }
+    if ($createdService) { Remove-Service sshd }
+    if ($configuredService) {
+        $restore = Invoke-CimMethod -InputObject $service -MethodName Change -Arguments @{PathName = $service.PathName}
+        if ($restore.ReturnValue -ne 0) { Write-Warning "Не удалось вернуть путь службы sshd: $($restore.ReturnValue)" }
     }
     Get-CimInstance Win32_UserProfile | Where-Object { $_.SID -eq $sid } | Remove-CimInstance
     Remove-LocalUser -Name $account
