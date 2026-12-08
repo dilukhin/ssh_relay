@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -262,6 +263,69 @@ if paramiko is not None:
             self.assertEqual(1, self.server.commands.count("test:lost-result"))
             self.assertTrue(self.exec("test:real-success")["ok"])
             self.assertEqual(1, self.server.commands.count("test:lost-result"))
+
+        @unittest.skipUnless(os.name == "posix", "Нужен системный OpenSSH.")
+        def test_native_reverse_recovers_and_rechecks_each_key(self):
+            self.forward.stop()
+            self.forward = ReverseSSHFixture(self.via_key, self.server.port)
+            self.forward.start(self.via_hosts, native=True)
+            self.overrides.update(SSH_RELAY_REAL_VIA_PORT=str(self.forward.port),
+                                  SSH_RELAY_REAL_VIA_FORWARD_PORT=str(self.forward.forward_port))
+            expected_sha = os.environ.get("SSH_RELAY_SOURCE_SHA", "a" * 40)
+            with patch.dict(os.environ, {"SSH_RELAY_SOURCE_SHA": expected_sha}):
+                self.start_daemon()
+                before = self.verified_preflight()
+                self.assertEqual(expected_sha, before["daemon_source_sha"])
+                original = self.server.execute_command
+
+                def lose_result(channel, command):
+                    if command == "test:native-lost-result":
+                        self.forward.drop_relay_connections()
+                    else:
+                        original(channel, command)
+
+                self.server.execute_command = lose_result
+                code, lost = self.verified_risky(before, command="test:native-lost-result")
+                self.assertNotEqual(0, code)
+                self.assertEqual("unknown", lost["operation_status"], lost)
+                self.wait_connected()
+                self.assertEqual(1, self.server.commands.count("test:native-lost-result"))
+
+                for hosts, alias in ((self.via_hosts, f"[127.0.0.1]:{self.forward.port}"),
+                                     (self.known_hosts, "unique-pc.invalid")):
+                    old = self.verified_preflight()
+                    original_hosts = hosts.read_text()
+                    keys = paramiko.HostKeys()
+                    keys.add(alias, self.wrong_host_key.get_name(), self.wrong_host_key)
+                    keys.save(str(hosts))
+                    try:
+                        self.forward.drop_relay_connections()
+                        deadline = time.monotonic() + 8
+                        while time.monotonic() < deadline:
+                            disconnected = self.status()
+                            if disconnected.get("ssh_status") == "disconnected":
+                                break
+                            time.sleep(0.05)
+                        self.assertEqual("disconnected", disconnected.get("ssh_status"), disconnected)
+                        self.assertIsNone(disconnected.get("verified_identity"), disconnected)
+                        self.assertIn("key", disconnected.get("last_error", "").lower(), disconnected)
+                        self.assertIsNone(self.forward.ssh_process.poll())
+                    finally:
+                        hosts.write_text(original_hosts)
+                    self.wait_connected()
+                    recovered = self.verified_preflight()
+                    self.assertGreater(recovered["connection_generation"], old["connection_generation"])
+                    self.assertEqual(old["remote_host_key_sha256"], recovered["remote_host_key_sha256"])
+                    code, stale = self.verified_risky(old)
+                    self.assertEqual(10, code, stale)
+                    self.assertEqual("not_started", stale["operation_status"], stale)
+
+                self.assertEqual(1, self.server.commands.count("test:native-lost-result"))
+                self.assertEqual(0, self.exec("test:real-success")["exit_code"])
+                self.stop_daemon()
+                self.assertFalse(core.session_file_path("ci-real-ssh").exists())
+                self.assertIsNone(self.forward.ssh_process.poll())
+                print(f"#57: OpenSSH -R, SHA {expected_sha}, unknown, ключи обоих узлов, старый pin и очистка.")
 
         @unittest.skipUnless(os.name == "posix", "Системный ssh-agent для этого опыта проверяется на Linux.")
         def test_system_openssh_reverse_tunnel_exec_and_sftp(self):

@@ -1,0 +1,49 @@
+name: Приёмка обратного SSH
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/reverse-ssh-acceptance.yml'
+      - 'tests/ci/windows_ssh_target.*'
+      - 'tests/test_ssh_route.py'
+      - 'tests/reverse_ssh_fixture.py'
+      - 'ssh_relay*.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-target:
+    name: Windows OpenSSH Server как конечный узел
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --disable-pip-version-check paramiko
+      - name: Проверить реальный Windows OpenSSH и очистку
+        shell: pwsh
+        env:
+          SSH_RELAY_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: ./tests/ci/windows_ssh_target.ps1
+  native-reconnect:
+    name: Восстановление поверх системного OpenSSH
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --disable-pip-version-check paramiko
+      - name: Оборвать только маршрут relay и проверить восстановление
+        env:
+          SSH_RELAY_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python -m unittest discover -s tests -p test_ssh_route.py -k test_native_reverse_recovers -v
