@@ -428,7 +428,8 @@ def download_cmd(args: argparse.Namespace) -> int:
         session = read_session(session_name)  # noqa: F405
         _require_transfer_daemon(session)
         backend = args.backend
-        if _version_tuple(session.get("version")) < (0, 15, 0):
+        current_daemon = _version_tuple(session.get("version")) >= (0, 15, 0)
+        if not current_daemon:
             if backend == "exec-stream":
                 raise RelayError("Для exec-stream нужен daemon 0.15.0 или новее. Обновите и перезапустите daemon.")
             backend = "sftp"
@@ -469,6 +470,9 @@ def download_cmd(args: argparse.Namespace) -> int:
         selected = probe.get("backend", "sftp")
         if selected not in ("sftp", "exec-stream") or (backend != "auto" and selected != backend):
             raise RelayError("Daemon подтвердил неожиданный способ скачивания.")
+        download_connection = probe.get("download_connection")
+        if current_daemon and (not isinstance(download_connection, str) or not download_connection):
+            raise RelayError("Daemon не подтвердил SSH-соединение для скачивания. Перезапустите daemon.")
         backend = selected
         reason = " (сервер отклонил подсистему SFTP)" if probe.get("sftp_rejected") else ""
         print(f"Способ скачивания: {backend}{reason}", flush=True)
@@ -497,6 +501,7 @@ def download_cmd(args: argparse.Namespace) -> int:
                     idle_timeout=idle_timeout,
                     remaining=remaining,
                     remote_path=args.remote_path,
+                    expected_download_connection=download_connection,
                     local_path=_download_envelope(
                         target,
                         phase="chunk",
@@ -510,6 +515,8 @@ def download_cmd(args: argparse.Namespace) -> int:
                     overwrite=bool(args.overwrite),
                     create_dirs=bool(args.create_dirs),
                 )
+                if response.get("download_connection") != download_connection:
+                    raise RelayError("Daemon вернул блок с другой привязкой к SSH-соединению.")
                 try:
                     chunk = base64.b64decode(str(response.get("chunk_b64", "")).encode("ascii"), validate=True)
                 except (ValueError, UnicodeEncodeError) as exc:
@@ -536,6 +543,7 @@ def download_cmd(args: argparse.Namespace) -> int:
             idle_timeout=idle_timeout,
             remaining=remaining,
             remote_path=args.remote_path,
+            expected_download_connection=download_connection,
             local_path=_download_envelope(
                 target,
                 phase="probe",
@@ -546,10 +554,12 @@ def download_cmd(args: argparse.Namespace) -> int:
             overwrite=bool(args.overwrite),
             create_dirs=bool(args.create_dirs),
         )
+        if final_probe.get("download_connection") != download_connection:
+            raise RelayError("Daemon вернул итоговую проверку с другой привязкой к SSH-соединению.")
         if int(final_probe.get("total_bytes", -1)) != total_size:
             raise RelayError("Удалённый файл изменился перед финальной заменой: изменился размер.")  # noqa: F405
         final_mtime = int(final_probe.get("remote_mtime", 0) or 0)
-        if remote_mtime and final_mtime != remote_mtime:
+        if (backend == "exec-stream" or remote_mtime) and final_mtime != remote_mtime:
             raise RelayError("Удалённый файл изменился перед финальной заменой: изменилось время модификации.")  # noqa: F405
 
         if target.exists() and not args.overwrite:

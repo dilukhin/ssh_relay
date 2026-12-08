@@ -503,7 +503,7 @@ def download_remote_file(
             except (EOFError, paramiko.SSHException) as exc:
                 raise core.RelayError("SFTP: канал закрыт или подсистема недоступна.") from exc
         try:
-            result = _exec_file_request(client, remote_source, meta, max_size, deadline)
+            result = _exec_file_request(client, remote_path, meta, max_size, deadline)
         except TimeoutError:
             raise
         except Exception as exc:

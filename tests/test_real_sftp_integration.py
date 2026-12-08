@@ -345,7 +345,7 @@ class RealSFTPIntegrationTests(unittest.TestCase):
         self.start_daemon()
 
     def large_download(self, via):
-        source = self.remote_root / "чей-то 'файл $HOME.bin"
+        source = self.remote_root / "чей-то 'файл \\ $HOME.bin"
         block = bytes(range(256)) * 4096
         with source.open("wb") as stream:
             for _ in range(50):
@@ -373,6 +373,31 @@ class RealSFTPIntegrationTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "Нужен конечный узел Linux с /proc.")
     def test_exec_stream_50_mib_via(self):
         self.large_download(via=True)
+
+    def test_download_rejects_reconnect_between_blocks(self):
+        source = self.remote_root / "source"
+        source.write_bytes(b"data")
+        arguments = {"remote_path": "/source", "overwrite": False, "create_dirs": False}
+        probe = core.request_daemon(
+            self.session, "download",
+            local_path=transfers.encode_transfer_path("result", kind="download", phase="probe", backend="auto"),
+            **arguments,
+        )
+        self.assertTrue(probe["ok"], probe)
+        self.server.drop_all_transports()
+        self.assertTrue(self.server.wait_for_connections(2))
+        self.wait_connected()
+
+        chunk = core.request_daemon(
+            self.session, "download", expected_download_connection=probe["download_connection"],
+            local_path=transfers.encode_transfer_path(
+                "result", kind="download", phase="chunk", backend=probe["backend"],
+                expected_size=probe["total_bytes"], expected_mtime=probe["remote_mtime"], offset=0,
+            ),
+            **arguments,
+        )
+        self.assertFalse(chunk["ok"], chunk)
+        self.assertIn("SSH-соединение изменилось во время скачивания", chunk["protocol_error"])
 
     def test_sftp_failure_after_acceptance_never_attempts_exec(self):
         target = self.local_root / "old"
