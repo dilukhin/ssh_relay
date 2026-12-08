@@ -22,9 +22,12 @@ try {
     $PSNativeCommandArgumentPassing = 'Standard'
     & (Join-Path (Split-Path $binary) 'ssh-keygen.exe') -q -t ed25519 -N '' -f $key
     if ($LASTEXITCODE -ne 0) { throw 'Не удалось создать испытательный ключ узла' }
-    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    & icacls $key /inheritance:r /grant:r "${identity}:(F)" 'SYSTEM:(F)' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Не удалось ограничить доступ к испытательному ключу' }
+    # OpenSSH под SYSTEM принимает только права SYSTEM и Administrators на ключ узла.
+    $acl = Get-Acl -LiteralPath $key
+    $acl.SetSecurityDescriptorSddlForm('D:P(A;;FA;;;SY)(A;;FA;;;BA)', [System.Security.AccessControl.AccessControlSections]::Access)
+    Set-Acl -LiteralPath $key -AclObject $acl
+    & icacls $key /setowner '*S-1-5-32-544' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось назначить Administrators владельцем ключа узла' }
 
     $config = Join-Path $root 'sshd_config'
     @(
