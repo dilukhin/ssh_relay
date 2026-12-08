@@ -39,6 +39,45 @@ def wait_server(port):
     raise RuntimeError("Испытательный Windows OpenSSH Server не открыл локальный порт.")
 
 
+def probe_windows_job(cli, via, generation):
+    script = Path(__file__).with_name("windows_job_probe.ps1").read_text(encoding="utf-8")
+    def invoke(mode):
+        text = f"$Mode = '{mode}'\n" + script
+        command = base64.b64encode(text.encode("utf-16le")).decode("ascii")
+        return cli("exec", f"powershell.exe -NoProfile -NonInteractive -EncodedCommand {command}")
+
+    try:
+        start = json.loads(invoke("start"))
+        if not start["started"]:
+            print(json.dumps({"windows_job_probe": start}, ensure_ascii=False))
+            return
+
+        via.drop_relay_connections()
+        # Дождаться подтверждённого нового SSH-соединения до чтения результата.
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            try:
+                identity = json.loads(cli("status", "--json"))["verified_identity"]
+                if identity["connection_generation"] > generation:
+                    break
+            except AssertionError:
+                pass
+            time.sleep(0.15)
+        else:
+            raise RuntimeError("SSH-сеанс после прерывания не восстановился.")
+
+        deadline = time.monotonic() + 18
+        while time.monotonic() < deadline:
+            outcome = json.loads(invoke("observe"))
+            if outcome["process_receipt"] and (start["method"] != "S4U" or outcome["state"] != "Running"):
+                break
+            time.sleep(0.25)
+        print(json.dumps({"windows_job_probe": start, "after_reconnect": outcome},
+                         ensure_ascii=False), flush=True)
+    finally:
+        invoke("cleanup")
+
+
 def verify_route(root, port):
     via_key = paramiko.RSAKey.generate(2048)
     algorithm, encoded, *_ = Path(os.environ["RELAY_TEST_TARGET_HOSTKEY"]).read_text().split()
@@ -119,6 +158,8 @@ def verify_route(root, port):
         assert digest == hashlib.sha256(destination.read_bytes()).hexdigest()
         cli("exec", "cmd.exe /d /c del ssh-relay-57.bin")
         cli("exec", "cmd.exe /d /c if exist ssh-relay-57.bin exit /b 9")
+        if os.environ.get("RELAY_WINDOWS_JOB_PROBE") == "1":
+            probe_windows_job(cli, via, status["verified_identity"]["connection_generation"])
         cli("stop")
         relay.wait(timeout=10)
         assert not session_file.exists()
