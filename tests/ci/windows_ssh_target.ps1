@@ -84,8 +84,23 @@ try {
         $restore = Invoke-CimMethod -InputObject $service -MethodName Change -Arguments @{PathName = $service.PathName}
         if ($restore.ReturnValue -ne 0) { throw "Не удалось вернуть путь службы sshd: $($restore.ReturnValue)" }
     }
-    if ($stoppedOriginal) { Start-Service sshd }
-    Get-CimInstance Win32_UserProfile | Where-Object { $_.SID -eq $sid } | Remove-CimInstance
-    Remove-LocalUser -Name $account
-    Remove-Item -LiteralPath $root -Recurse -Force
+    try {
+        $deadline = (Get-Date).AddSeconds(35)
+        do {
+            $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"
+            if (!$profile) { break }
+            try {
+                $profile | Remove-CimInstance -ErrorAction Stop
+                break
+            } catch {
+                if ((Get-Date) -ge $deadline) { throw }
+                Start-Sleep -Seconds 1
+            }
+        } while ($true)
+        if (Get-CimInstance Win32_UserProfile -Filter "SID='$sid'") { throw 'Профиль испытательной записи не удалён' }
+    } finally {
+        if ($stoppedOriginal) { Start-Service sshd }
+        Remove-LocalUser -Name $account
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
 }
