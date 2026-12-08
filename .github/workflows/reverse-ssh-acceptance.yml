@@ -5,7 +5,7 @@ on:
     paths:
       - '.github/workflows/reverse-ssh-acceptance.yml'
       - 'tests/ci/windows_ssh_target.*'
-      - 'tests/ci/windows_job_probe.ps1'
+      - 'tests/ci/windows_job_*.ps1'
       - 'tests/test_ssh_route.py'
       - 'tests/reverse_ssh_fixture.py'
       - 'ssh_relay*.py'

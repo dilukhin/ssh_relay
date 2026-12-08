@@ -17,6 +17,8 @@ $createdService = $false
 $configuredService = $false
 $stoppedOriginal = $false
 $startTime = Get-Date
+$taskName = 'SshRelay60-' + [guid]::NewGuid().ToString('N')
+$installedTask = $false
 try {
     $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
     $listener.Start()
@@ -71,13 +73,48 @@ try {
     $env:RELAY_TEST_TARGET_PASSWORD = $password
     $env:RELAY_TEST_TARGET_HOSTKEY = "$key.pub"
     $env:PYTHONIOENCODING = "utf-8"
+    if ($env:RELAY_WINDOWS_JOB_PROBE -eq '1') {
+        $jobRoot = Join-Path $root 'scheduled-worker'
+        $spool = Join-Path $jobRoot 'spool'
+        New-Item -ItemType Directory -Path $spool | Out-Null
+        $acl = Get-Acl -LiteralPath $jobRoot
+        $acl.SetSecurityDescriptorSddlForm(
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;$sid)",
+            [System.Security.AccessControl.AccessControlSections]::Access
+        )
+        Set-Acl -LiteralPath $jobRoot -AclObject $acl
+        & icacls $root /grant "*${sid}:(RX)" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось разрешить доступ к каталогу стенда' }
+        & icacls $spool /grant "*${sid}:(OI)(CI)(M)" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось разрешить запись в испытательную очередь' }
+        $worker = Join-Path $jobRoot 'worker.ps1'
+        Get-Content -LiteralPath (Join-Path $PSScriptRoot 'windows_job_worker.ps1') -Raw |
+            Set-Content -LiteralPath $worker -Encoding utf8BOM
+        $powershell = Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        $arguments = '-NoProfile -NonInteractive -File "' + $worker + '" -Spool "' + $spool + '"'
+        $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 4)
+        Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings `
+            -User "$env:COMPUTERNAME\$account" -Password $password -RunLevel Limited | Out-Null
+        $installedTask = $true
+        Start-ScheduledTask -TaskName $taskName
+        $env:RELAY_WINDOWS_JOB_SPOOL = $spool
+        $env:RELAY_WINDOWS_JOB_SID = $sid
+    }
     python tests/ci/windows_ssh_target.py
     if ($LASTEXITCODE -ne 0) { throw 'Приёмка Windows OpenSSH Server завершилась ошибкой' }
 } catch {
+    if ($installedTask) {
+        Get-ScheduledTaskInfo -TaskName $taskName | Select-Object LastRunTime, LastTaskResult
+    }
     Get-WinEvent -FilterHashtable @{LogName = 'OpenSSH/Operational'; StartTime = $startTime} -MaxEvents 15 -ErrorAction SilentlyContinue |
         Select-Object -ExpandProperty Message
     throw
 } finally {
+    if ($installedTask) {
+        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+    }
     if ($createdService -or $configuredService) { Stop-Service sshd -ErrorAction SilentlyContinue }
     if ($createdService) { Remove-Service sshd }
     if ($configuredService) {
