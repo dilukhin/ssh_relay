@@ -303,6 +303,122 @@ class RealSFTPIntegrationTests(unittest.TestCase):
         self.assertEqual(0, replaced.returncode, replaced.stdout + replaced.stderr)
         self.assertEqual(b"remote-new", target.read_bytes())
 
+    def configure_upload(self, target, total, *, interrupt=False, corrupt=False):
+        self.stop_daemon()
+        self.server.sftp_root = None
+        name = os.fsencode(target)
+        allowed = {}
+        for phase in ("probe", "begin", "chunk", "finish"):
+            for offset in {0, total, *range(0, total, transfers.TRANSFER_CHUNK_SIZE)}:
+                for overwrite in (False, True):
+                    for discard in (False, True):
+                        command = transfers._upload_command(phase, len(name), offset, total, overwrite, True, discard)
+                        allowed[command] = phase
+
+        def serve(channel, command):
+            try:
+                channel.settimeout(4)
+                with channel.makefile("rb") as stream:
+                    data = stream.read(transfers.TRANSFER_CHUNK_SIZE + 8192)
+                if command not in allowed or not data.startswith(name):
+                    channel.send_exit_status(1)
+                    return
+                if corrupt and allowed[command] == "chunk":
+                    data = data[:-1] + bytes([data[-1] ^ 1])
+                result = subprocess.run(["/bin/sh", "-c", command], input=data, timeout=5, capture_output=True)
+                if interrupt and allowed[command] == "chunk":
+                    channel.get_transport().close()
+                    return
+                channel.sendall(result.stdout)
+                channel.sendall_stderr(b"PRIVATE-STDERR-MARKER")
+                channel.send_exit_status(result.returncode)
+            finally:
+                channel.close()
+        self.server.execute_command = serve
+        self.start_daemon()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Нужны утилиты Linux.")
+    def test_upload_exec_stream_binary_and_partial(self):
+        target = self.remote_root / "new" / "тест ' $HOME ; $(false)\n"
+        source = self.local_root / "source"
+        data = bytes(range(256)) * 4100 + b"PRIVATE-BINARY"
+        source.write_bytes(data)
+        self.configure_upload(target, len(data))
+        args = ["upload", "--name", SESSION_NAME, "--create-dirs", str(source), str(target)]
+        forced = self.run_cli(*args, "--backend", "sftp")
+        self.assertNotEqual(forced.returncode, 0)
+        self.assertEqual(self.server.commands, [])
+        self.assertFalse(target.parent.exists())
+        auto = self.run_cli(*args)
+        self.assertEqual(0, auto.returncode, auto.stderr)
+        self.assertIn("exec-stream", auto.stdout)
+        self.assertEqual(target.read_bytes(), data)
+        self.assertNotIn("PRIVATE", auto.stdout + auto.stderr + str(self.server.commands))
+        self.assertNotIn(target.name, str(self.server.commands))
+        self.assertNotEqual(0, self.run_cli(*args).returncode)
+        target.write_bytes(b"old")
+        partial = Path(transfers.remote_partial_path(str(target)))
+        partial.write_bytes(b"left")
+        refused = self.run_cli(*args, "--overwrite")
+        self.assertNotEqual(0, refused.returncode)
+        self.assertEqual(b"old", target.read_bytes())
+        self.assertEqual(b"left", partial.read_bytes())
+        source.write_bytes(b"")
+        self.configure_upload(target, 0)
+        forced = self.run_cli(*args, "--backend", "exec-stream", "--overwrite", "--discard-partial")
+        self.assertEqual(0, forced.returncode, forced.stderr)
+        self.assertEqual(target.read_bytes(), b"")
+        self.assertFalse(partial.exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Нужны утилиты Linux.")
+    def test_upload_exec_stream_interruption_and_corruption(self):
+        source = self.local_root / "source"
+        source.write_bytes(b"binary\x00")
+        for interrupt in (False, True):
+            target = self.remote_root / str(interrupt)
+            target.write_bytes(b"old")
+            self.configure_upload(target, 7, interrupt=interrupt, corrupt=not interrupt)
+            previous = len(self.server.commands)
+            result = self.run_cli("upload", "--name", SESSION_NAME, "--overwrite", "--create-dirs",
+                                  str(source), str(target))
+            self.assertNotEqual(0, result.returncode)
+            self.assertEqual(b"old", target.read_bytes())
+            self.assertTrue(Path(transfers.remote_partial_path(str(target))).exists())
+            self.assertEqual(1, sum("oflag=append" in line for line in self.server.commands[previous:]))
+            if not interrupt:
+                self.assertIn("SHA-256", result.stderr)
+
+    def test_upload_probe_timeout_and_sftp_error_do_not_fall_back(self):
+        source = self.local_root / "source"
+        source.write_bytes(b"binary")
+        args = ["upload", "--name", SESSION_NAME, str(source), "/missing/target"]
+        self.assertNotEqual(0, self.run_cli(*args).returncode)
+
+        def delayed_reply(server, channel, name):
+            time.sleep(0.5)
+            return False
+
+        with patch.object(_RelayTestServer, "check_channel_subsystem_request", delayed_reply):
+            result = self.run_cli(*args, "--idle-timeout", "0.2")
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual([], self.server.commands)
+
+    def test_upload_rejects_reconnect_before_write(self):
+        arguments = dict(remote_path="/result", overwrite=False, create_dirs=False, content_b64="")
+        probe = core.request_daemon(self.session, "upload", local_path=transfers.encode_transfer_path(
+            "source", kind="upload", phase="probe", backend="auto", total_size=0), **arguments)
+        self.assertEqual("sftp", probe["backend"])
+        self.server.drop_all_transports()
+        self.assertTrue(self.server.wait_for_connections(2))
+        self.wait_connected()
+        begin = core.request_daemon(self.session, "upload", expected_upload_connection=probe["upload_connection"],
+                                    local_path=transfers.encode_transfer_path(
+                                        "source", kind="upload", phase="begin", backend="sftp", total_size=0),
+                                    **arguments)
+        self.assertFalse(begin["ok"])
+        self.assertIn("SSH-соединение изменилось", begin["protocol_error"])
+        self.assertFalse((self.remote_root / ".result.ssh-relay.part").exists())
+
     def configure_exec_server(self, source, *, via=False, fail_chunk=False):
         """Стенд исполняет только заранее вычисленные чтения одного временного файла."""
         self.stop_daemon()

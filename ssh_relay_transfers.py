@@ -316,10 +316,10 @@ class _SubsystemRejected(Exception):
 
 
 @contextmanager
-def _download_channel(client: Any, deadline: float):
+def _transfer_channel(client: Any, deadline: float):
     transport = client.get_transport()
     if transport is None or not transport.is_active() or not transport.is_authenticated():
-        raise _require_core().RelayError("Нет подтверждённого SSH-соединения для скачивания.")
+        raise _require_core().RelayError("Нет подтверждённого SSH-соединения для передачи.")
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError
@@ -374,7 +374,7 @@ def read_optional_sftp_file(client: Any, path: str, limit: int) -> bytes | None:
     import paramiko
 
     try:
-        with _download_channel(client, time.monotonic() + 10) as channel:
+        with _transfer_channel(client, time.monotonic() + 10) as channel:
             _request_sftp(channel, detect_rejection=True)
             with paramiko.SFTPClient(channel) as sftp:
                 try:
@@ -399,6 +399,27 @@ def _exec_file_command(size: int | None = None, mtime: int = 0, offset: int = 0)
             f'exec dd bs={TRANSFER_CHUNK_SIZE} skip={offset // TRANSFER_CHUNK_SIZE} count=1 <&3')
 
 
+def _stream_response(channel, limit, deadline):
+    core = _require_core()
+    data = bytearray()
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        if channel.recv_stderr_ready():
+            channel.recv_stderr(32768)
+        if channel.recv_ready():
+            data.extend(channel.recv(65536))
+            if len(data) > limit:
+                raise core.RelayError("exec-stream: сервер передал больше ожидаемого объёма.")
+            continue
+        if ((channel.eof_received or channel.closed) and channel.exit_status_ready()
+                and not channel.recv_ready() and not channel.recv_stderr_ready()):
+            break
+        time.sleep(0.005)
+    code = channel.recv_exit_status()
+    return data, code
+
+
 def _exec_file_request(client: Any, path: str, meta: dict[str, Any], max_size: int,
                        deadline: float) -> dict[str, Any]:
     core = _require_core()
@@ -414,26 +435,11 @@ def _exec_file_request(client: Any, path: str, meta: dict[str, Any], max_size: i
         limit = min(TRANSFER_CHUNK_SIZE, size - offset)
         command = _exec_file_command(size, mtime, offset)
 
-    data = bytearray()
-    with _download_channel(client, deadline) as channel:
+    with _transfer_channel(client, deadline) as channel:
         channel.exec_command(command)
         channel.sendall(path.encode("utf-8"))
         channel.shutdown_write()
-        while True:
-            if time.monotonic() >= deadline:
-                raise TimeoutError
-            if channel.recv_stderr_ready():
-                channel.recv_stderr(32768)
-            if channel.recv_ready():
-                data.extend(channel.recv(65536))
-                if len(data) > limit:
-                    raise core.RelayError("exec-stream: сервер передал больше ожидаемого объёма.")
-                continue
-            if ((channel.eof_received or channel.closed) and channel.exit_status_ready()
-                    and not channel.recv_ready() and not channel.recv_stderr_ready()):
-                break
-            time.sleep(0.005)
-        code = channel.recv_exit_status()
+        data, code = _stream_response(channel, limit, deadline)
         if code != 0:
             raise core.RelayError(f"exec-stream: чтение не подтверждено, код завершения {code}.")
 
@@ -510,7 +516,7 @@ def download_remote_file(
         if backend != "exec-stream":
             import paramiko
             try:
-                with _download_channel(client, deadline) as channel:
+                with _transfer_channel(client, deadline) as channel:
                     _request_sftp(channel, detect_rejection=backend == "auto")
                     with paramiko.SFTPClient(channel) as sftp:
                         return _sftp_download(sftp, remote_source, meta, max_size, timeout_seconds)
@@ -600,6 +606,91 @@ def _sftp_download(sftp: Any, remote_source: str, meta: dict[str, Any],
     }
 
 
+def _upload_command(phase, path_length, offset, size, overwrite, create_dirs, discard):
+    """Только проверенные числа и постоянные фрагменты. Путь и данные идут по stdin."""
+    common = (
+        "set -eu; umask 077; export LC_ALL=C; "
+        f"p=$(dd bs=1 count={path_length} 2>/dev/null && printf .); "
+        'p=${p%.}; test "${#p}" -eq ' + str(path_length) + '; '
+        'case "$p" in /*) ;; *) p="./$p";; esac; '
+        'd=${p%/*}; d=${d:-/}; t="$d/.${p##*/}.ssh-relay.part"; '
+        'test ! -L "$p" && test ! -L "$t" || exit 11; '
+        'exists=0; part=-; '
+        'if test -e "$p"; then test -f "$p" || exit 11; exists=1; fi; '
+        'if test -e "$t"; then test -f "$t" && test "$(stat -c %h "$t")" = 1 || exit 11; '
+        'part=$(stat -c %s "$t"); fi; '
+    )
+    if phase == "probe":
+        return common + ('parent=0; if test -d "$d"; then parent=1; fi; '
+                         'echo "$exists $part $parent"')
+    if not overwrite:
+        common += 'test "$exists" = 0 || exit 12; '
+    if phase == "begin":
+        if create_dirs:
+            common += 'mkdir -p "$d"; '
+        if discard:
+            common += 'if test "$part" != -; then rm "$t"; fi; '
+        return common + '(set -C; : > "$t"); stat -c %s "$t"'
+    if phase == "chunk":
+        return common + (f'test "$part" = {offset} || exit 13; '
+                         'dd bs=65536 of="$t" oflag=append,nofollow conv=notrunc,nocreat 2>/dev/null; '
+                         'stat -c %s "$t"')
+    # В режиме без замены ln атомарно отказывает, если имя успел занять другой процесс.
+    publish = 'mv -fT "$t" "$p"; ' if overwrite else 'ln -T "$t" "$p"; rm "$t"; '
+    return common + (f'test "$part" = {size} || exit 13; '
+                     'expected=$(cat); actual=$(sha256sum < "$t"); '
+                     'test "${actual%% *}" = "$expected" || exit 14; '
+                     + publish + 'stat -c %s "$p"')
+
+
+def _exec_upload(client, path, meta, content, overwrite, create_dirs, deadline):
+    core = _require_core()
+    phase, total = meta["phase"], meta["total_size"]
+    offset = meta.get("offset", 0)
+    if type(offset) is not int or not 0 <= offset <= total:
+        raise core.RelayError("Некорректное смещение отправки.")
+    if phase == "chunk":
+        if not 0 < len(content) <= min(TRANSFER_CHUNK_SIZE, total - offset):
+            raise core.RelayError("Некорректный размер блока отправки.")
+    elif content:
+        raise core.RelayError("Данные допускаются только при записи блока.")
+    if phase == "finish":
+        checksum = meta.get("sha256")
+        if not isinstance(checksum, str) or not re.fullmatch("[0-9a-f]{64}", checksum):
+            raise core.RelayError("Для завершения отправки нужен SHA-256.")
+        content = checksum.encode("ascii")
+
+    raw = path.encode("utf-8")
+    if len(raw) > 4096 or posixpath.basename(path) in ("", ".", ".."):
+        raise core.RelayError("Недопустимый путь назначения.")
+    command = _upload_command(phase, len(raw), offset, total, overwrite, create_dirs, meta.get("discard_partial"))
+    with _transfer_channel(client, deadline) as channel:
+        channel.exec_command(command)
+        channel.sendall(raw + content)
+        channel.shutdown_write()
+        data, code = _stream_response(channel, 96, deadline)
+        if code != 0:
+            reason = {11: "Недопустимый тип файла или ссылка.", 12: "Файл уже существует.",
+                      13: "Размер частичного файла изменился.", 14: "Не совпадает SHA-256."}
+            raise core.RelayError(reason.get(code, f"Запись не подтверждена, код завершения {code}."))
+
+    result = dict(ok=True, backend="exec-stream", local_path=meta["local_path"], remote_path=path,
+                  total_bytes=total, partial_path=remote_partial_path(path))
+    if phase == "probe":
+        match = re.fullmatch(rb"([01]) (-|[0-9]+) ([01])\n", data)
+        if not match:
+            raise core.RelayError("Не удалось проверить назначение.")
+        target, part, parent = match.groups()
+        if parent == b"0" and not create_dirs:
+            raise core.RelayError("Каталог назначения отсутствует. Укажите --create-dirs.")
+        return dict(result, target_exists=target == b"1", parent_exists=parent == b"1",
+                    partial_size=None if part == b"-" else int(part))
+    expected = {"begin": 0, "chunk": offset + len(content), "finish": total}[phase]
+    if data != f"{expected}\n".encode("ascii"):
+        raise core.RelayError("Сервер не подтвердил размер после записи.")
+    return dict(result, bytes_uploaded=expected)
+
+
 def upload_file_content(
     client: Any,
     local_path: str,
@@ -633,7 +724,7 @@ def upload_file_content(
     if phase not in {"probe", "begin", "chunk", "finish"}:
         raise core.RelayError("Некорректная фаза загрузки.")
     total_size = meta.get("total_size")
-    if not isinstance(total_size, int) or total_size < 0:
+    if type(total_size) is not int or total_size < 0:
         raise core.RelayError("Некорректный размер загружаемого файла.")
     if total_size > max_size:
         raise core.RelayError(
@@ -643,193 +734,238 @@ def upload_file_content(
     if not remote_path.strip() or remote_path.endswith("/") or "\x00" in remote_path:
         raise core.RelayError("Удалённый путь должен указывать на допустимое имя файла.")
 
-    remote_target = core.normalize_remote_sftp_path(remote_path).rstrip("/")
+    backend = meta.get("backend")
+    if backend not in (None, "auto", "sftp", "exec-stream") or (backend == "auto" and phase != "probe"):
+        raise core.RelayError("Некорректный способ отправки.")
+
+    def via_sftp(sftp):
+        result = _sftp_upload(sftp, core.normalize_remote_sftp_path(remote_path), meta, content,
+                              overwrite, create_dirs, timeout_seconds)
+        return {**result, "backend": "sftp"}
+
+    if backend is None:
+        # Совместимость с CLI до 0.17.
+        try:
+            sftp = client.open_sftp()
+        except Exception as exc:
+            raise core.RelayError("Не удалось открыть SFTP-канал через активную SSH-сессию.") from exc
+        try:
+            return via_sftp(sftp)
+        finally:
+            sftp.close()
+
+    timeout, _ = _effective_timeout(meta, timeout_seconds)
+    deadline = time.monotonic() + timeout
+
+    def transfer():
+        rejected = False
+        if backend != "exec-stream":
+            import paramiko
+            try:
+                with _transfer_channel(client, deadline) as channel:
+                    _request_sftp(channel, detect_rejection=backend == "auto")
+                    with paramiko.SFTPClient(channel) as sftp:
+                        return via_sftp(sftp)
+            except _SubsystemRejected:
+                rejected = True
+            except TimeoutError:
+                raise
+            except (OSError, EOFError, paramiko.SSHException) as exc:
+                raise core.RelayError("SFTP не подтвердил операцию. Проверьте состояние файла.") from exc
+        try:
+            result = _exec_upload(client, remote_path, meta, content, overwrite, create_dirs, deadline)
+        except TimeoutError:
+            raise
+        except Exception as exc:
+            prefix = "Сервер отклонил подсистему SFTP. " if rejected else ""
+            detail = str(exc) if isinstance(exc, core.RelayError) else "Исход операции неизвестен. Проверьте файл."
+            raise core.RelayError(f"{prefix}Способ exec-stream: {detail}") from exc
+        return {**result, "sftp_rejected": rejected}
+
+    return _timed_call(meta, timeout_seconds, transfer)
+
+
+def _sftp_upload(sftp, remote_target, meta, content, overwrite, create_dirs, timeout_seconds):
+    core = _require_core()
+    phase, total_size = meta["phase"], meta["total_size"]
+    remote_target = remote_target.rstrip("/")
     remote_parent = core.remote_parent_directory(remote_target)
     partial = remote_partial_path(remote_target)
+    effective_timeout, _ = _effective_timeout(meta, timeout_seconds)
+    _set_sftp_timeout(sftp, effective_timeout)
 
-    try:
-        sftp = client.open_sftp()
-    except Exception as exc:
-        raise core.RelayError("Не удалось открыть SFTP-канал через активную SSH-сессию.") from exc
-
-    try:
-        effective_timeout, _ = _effective_timeout(meta, timeout_seconds)
-        _set_sftp_timeout(sftp, effective_timeout)
-
-        parent_exists = True
-        if phase == "probe":
-            try:
-                parent_attrs = _timed_call(meta, timeout_seconds, lambda: sftp.stat(remote_parent))
-                parent_mode = getattr(parent_attrs, "st_mode", 0)
-                if parent_mode and not stat.S_ISDIR(parent_mode):
-                    raise core.RelayError("Удалённый родительский путь существует, но не является каталогом.")
-            except core.RelayError:
-                raise
-            except OSError as exc:
-                if create_dirs:
-                    parent_exists = False
-                else:
-                    raise core.RelayError(
-                        "Удалённый каталог назначения не существует. Укажите --create-dirs или создайте его вручную."
-                    ) from exc
-        elif create_dirs:
-            _ensure_remote_directory(sftp, remote_parent, meta, timeout_seconds)
-        else:
-            try:
-                parent_attrs = _timed_call(meta, timeout_seconds, lambda: sftp.stat(remote_parent))
-                parent_mode = getattr(parent_attrs, "st_mode", 0)
-                if parent_mode and not stat.S_ISDIR(parent_mode):
-                    raise core.RelayError("Удалённый родительский путь существует, но не является каталогом.")
-            except core.RelayError:
-                raise
-            except OSError as exc:
-                raise core.RelayError(
-                    "Удалённый каталог назначения не существует. Укажите --create-dirs или создайте его вручную."
-                ) from exc
-
-        target_exists, _ = _remote_target_state(sftp, remote_target, meta, timeout_seconds)
-        partial_size = _optional_stat_size(sftp, partial, meta, timeout_seconds)
-
-        if phase == "probe":
-            return {
-                "ok": True,
-                "local_path": meta["local_path"],
-                "remote_path": remote_target,
-                "total_bytes": total_size,
-                "target_exists": target_exists,
-                "partial_path": partial,
-                "partial_size": partial_size,
-                "parent_exists": parent_exists,
-            }
-
-        if phase == "begin":
-            if target_exists and not overwrite:
-                raise core.RelayError("Удалённый файл уже существует. Укажите --overwrite для перезаписи.")
-            discard_partial = bool(meta.get("discard_partial", False))
-            if partial_size is not None:
-                if not discard_partial:
-                    raise core.RelayError(
-                        f"Найден частичный удалённый файл {partial} размером {partial_size} байт. "
-                        "Автоматическое resume не поддерживается; сначала проверьте состояние, затем используйте --discard-partial для явного перезапуска."
-                    )
-                _timed_call(meta, timeout_seconds, lambda: sftp.remove(partial))
-            remote_file = None
-            try:
-                remote_file = _timed_call(meta, timeout_seconds, lambda: sftp.open(partial, "wb"))
-                _timed_call(meta, timeout_seconds, remote_file.flush)
-            except core.RelayError:
-                raise
-            except OSError as exc:
-                raise core.RelayError(f"Не удалось создать временный удалённый файл: {partial}") from exc
-            finally:
-                if remote_file is not None:
-                    try:
-                        remote_file.close()
-                    except (AttributeError, OSError):
-                        pass
-            return {
-                "ok": True,
-                "local_path": meta["local_path"],
-                "remote_path": remote_target,
-                "partial_path": partial,
-                "bytes_uploaded": 0,
-                "total_bytes": total_size,
-            }
-
-        if partial_size is None:
-            raise core.RelayError(
-                f"Частичный удалённый файл {partial} не найден. Не продолжайте передачу вслепую; начните её заново после проверки состояния."
-            )
-
-        if phase == "chunk":
-            offset = meta.get("offset")
-            if not isinstance(offset, int) or offset < 0:
-                raise core.RelayError("Некорректное смещение чанка загрузки.")
-            if partial_size != offset:
-                raise core.RelayError(
-                    f"Размер частичного удалённого файла изменился: ожидается {offset} байт, фактически {partial_size} байт. "
-                    "Автоматическое продолжение запрещено."
-                )
-            if not content:
-                raise core.RelayError("Получен пустой чанк загрузки.")
-            if offset + len(content) > total_size:
-                raise core.RelayError("Чанк загрузки выходит за объявленный размер файла.")
-            remote_file = None
-            try:
-                remote_file = _timed_call(meta, timeout_seconds, lambda: sftp.open(partial, "r+b"))
-                remote_file.seek(offset)
-                _timed_call(meta, timeout_seconds, lambda: remote_file.write(content))
-                _timed_call(meta, timeout_seconds, remote_file.flush)
-            except core.RelayError:
-                raise
-            except OSError as exc:
-                raise core.RelayError(f"Ошибка при загрузке чанка файла: {exc}") from exc
-            finally:
-                if remote_file is not None:
-                    try:
-                        remote_file.close()
-                    except (AttributeError, OSError):
-                        pass
-            actual_size = _optional_stat_size(sftp, partial, meta, timeout_seconds)
-            expected_after = offset + len(content)
-            if actual_size != expected_after:
-                raise core.RelayError(
-                    f"После записи чанка размер частичного файла не подтверждён: ожидается {expected_after}, фактически {actual_size}."
-                )
-            return {
-                "ok": True,
-                "local_path": meta["local_path"],
-                "remote_path": remote_target,
-                "partial_path": partial,
-                "bytes_uploaded": actual_size,
-                "total_bytes": total_size,
-            }
-
-        # finish
-        if content:
-            raise core.RelayError("Финальный запрос загрузки не должен содержать данные.")
-        if partial_size != total_size:
-            raise core.RelayError(
-                f"Финальный размер временного файла не совпадает: ожидается {total_size}, фактически {partial_size}."
-            )
-        target_exists, _ = _remote_target_state(sftp, remote_target, meta, timeout_seconds)
-        if target_exists and not overwrite:
-            raise core.RelayError("Удалённый файл появился во время загрузки. Финальная замена не выполнена.")
+    parent_exists = True
+    if phase == "probe":
         try:
-            if target_exists:
-                try:
-                    rename = sftp.posix_rename
-                except AttributeError as exc:
-                    raise core.RelayError(
-                        "SFTP-сервер не поддерживает безопасную атомарную замену существующего файла. "
-                        "Готовый файл не удалён; частичный файл сохранён."
-                    ) from exc
-                try:
-                    _timed_call(meta, timeout_seconds, lambda: rename(partial, remote_target))
-                except OSError as exc:
-                    raise core.RelayError(
-                        "Не удалось безопасно заменить существующий удалённый файл через posix-rename; "
-                        "готовый файл не удалён, частичный файл сохранён."
-                    ) from exc
-            else:
-                _timed_call(meta, timeout_seconds, lambda: sftp.rename(partial, remote_target))
+            parent_attrs = _timed_call(meta, timeout_seconds, lambda: sftp.stat(remote_parent))
+            parent_mode = getattr(parent_attrs, "st_mode", 0)
+            if parent_mode and not stat.S_ISDIR(parent_mode):
+                raise core.RelayError("Удалённый родительский путь существует, но не является каталогом.")
         except core.RelayError:
             raise
         except OSError as exc:
-            raise core.RelayError(f"Не удалось переименовать временный удалённый файл: {exc}") from exc
-
-        final_attrs = _timed_call(meta, timeout_seconds, lambda: _remote_stat_regular(sftp, remote_target))
-        final_size = int(getattr(final_attrs, "st_size", 0) or 0)
-        if final_size != total_size:
+            if create_dirs:
+                parent_exists = False
+            else:
+                raise core.RelayError(
+                    "Удалённый каталог назначения не существует. Укажите --create-dirs или создайте его вручную."
+                ) from exc
+    elif create_dirs:
+        _ensure_remote_directory(sftp, remote_parent, meta, timeout_seconds)
+    else:
+        try:
+            parent_attrs = _timed_call(meta, timeout_seconds, lambda: sftp.stat(remote_parent))
+            parent_mode = getattr(parent_attrs, "st_mode", 0)
+            if parent_mode and not stat.S_ISDIR(parent_mode):
+                raise core.RelayError("Удалённый родительский путь существует, но не является каталогом.")
+        except core.RelayError:
+            raise
+        except OSError as exc:
             raise core.RelayError(
-                f"После финального переименования размер удалённого файла неожиданно равен {final_size}, ожидалось {total_size}."
+                "Удалённый каталог назначения не существует. Укажите --create-dirs или создайте его вручную."
+            ) from exc
+
+    target_exists, _ = _remote_target_state(sftp, remote_target, meta, timeout_seconds)
+    partial_size = _optional_stat_size(sftp, partial, meta, timeout_seconds)
+
+    if phase == "probe":
+        return {
+            "ok": True,
+            "local_path": meta["local_path"],
+            "remote_path": remote_target,
+            "total_bytes": total_size,
+            "target_exists": target_exists,
+            "partial_path": partial,
+            "partial_size": partial_size,
+            "parent_exists": parent_exists,
+        }
+
+    if phase == "begin":
+        if target_exists and not overwrite:
+            raise core.RelayError("Удалённый файл уже существует. Укажите --overwrite для перезаписи.")
+        discard_partial = bool(meta.get("discard_partial", False))
+        if partial_size is not None:
+            if not discard_partial:
+                raise core.RelayError(
+                    f"Найден частичный удалённый файл {partial} размером {partial_size} байт. "
+                    "Автоматическое resume не поддерживается; сначала проверьте состояние, затем используйте --discard-partial для явного перезапуска."
+                )
+            _timed_call(meta, timeout_seconds, lambda: sftp.remove(partial))
+        remote_file = None
+        try:
+            remote_file = _timed_call(meta, timeout_seconds, lambda: sftp.open(partial, "wb"))
+            _timed_call(meta, timeout_seconds, remote_file.flush)
+        except core.RelayError:
+            raise
+        except OSError as exc:
+            raise core.RelayError(f"Не удалось создать временный удалённый файл: {partial}") from exc
+        finally:
+            if remote_file is not None:
+                try:
+                    remote_file.close()
+                except (AttributeError, OSError):
+                    pass
+        return {
+            "ok": True,
+            "local_path": meta["local_path"],
+            "remote_path": remote_target,
+            "partial_path": partial,
+            "bytes_uploaded": 0,
+            "total_bytes": total_size,
+        }
+
+    if partial_size is None:
+        raise core.RelayError(
+            f"Частичный удалённый файл {partial} не найден. Не продолжайте передачу вслепую; начните её заново после проверки состояния."
+        )
+
+    if phase == "chunk":
+        offset = meta.get("offset")
+        if not isinstance(offset, int) or offset < 0:
+            raise core.RelayError("Некорректное смещение чанка загрузки.")
+        if partial_size != offset:
+            raise core.RelayError(
+                f"Размер частичного удалённого файла изменился: ожидается {offset} байт, фактически {partial_size} байт. "
+                "Автоматическое продолжение запрещено."
+            )
+        if not content:
+            raise core.RelayError("Получен пустой чанк загрузки.")
+        if offset + len(content) > total_size:
+            raise core.RelayError("Чанк загрузки выходит за объявленный размер файла.")
+        remote_file = None
+        try:
+            remote_file = _timed_call(meta, timeout_seconds, lambda: sftp.open(partial, "r+b"))
+            remote_file.seek(offset)
+            _timed_call(meta, timeout_seconds, lambda: remote_file.write(content))
+            _timed_call(meta, timeout_seconds, remote_file.flush)
+        except core.RelayError:
+            raise
+        except OSError as exc:
+            raise core.RelayError(f"Ошибка при загрузке чанка файла: {exc}") from exc
+        finally:
+            if remote_file is not None:
+                try:
+                    remote_file.close()
+                except (AttributeError, OSError):
+                    pass
+        actual_size = _optional_stat_size(sftp, partial, meta, timeout_seconds)
+        expected_after = offset + len(content)
+        if actual_size != expected_after:
+            raise core.RelayError(
+                f"После записи чанка размер частичного файла не подтверждён: ожидается {expected_after}, фактически {actual_size}."
             )
         return {
             "ok": True,
             "local_path": meta["local_path"],
             "remote_path": remote_target,
-            "bytes_uploaded": final_size,
+            "partial_path": partial,
+            "bytes_uploaded": actual_size,
             "total_bytes": total_size,
         }
-    finally:
-        sftp.close()
+
+    # finish
+    if content:
+        raise core.RelayError("Финальный запрос загрузки не должен содержать данные.")
+    if partial_size != total_size:
+        raise core.RelayError(
+            f"Финальный размер временного файла не совпадает: ожидается {total_size}, фактически {partial_size}."
+        )
+    target_exists, _ = _remote_target_state(sftp, remote_target, meta, timeout_seconds)
+    if target_exists and not overwrite:
+        raise core.RelayError("Удалённый файл появился во время загрузки. Финальная замена не выполнена.")
+    try:
+        if target_exists:
+            try:
+                rename = sftp.posix_rename
+            except AttributeError as exc:
+                raise core.RelayError(
+                    "SFTP-сервер не поддерживает безопасную атомарную замену существующего файла. "
+                    "Готовый файл не удалён; частичный файл сохранён."
+                ) from exc
+            try:
+                _timed_call(meta, timeout_seconds, lambda: rename(partial, remote_target))
+            except OSError as exc:
+                raise core.RelayError(
+                    "Не удалось безопасно заменить существующий удалённый файл через posix-rename; "
+                    "готовый файл не удалён, частичный файл сохранён."
+                ) from exc
+        else:
+            _timed_call(meta, timeout_seconds, lambda: sftp.rename(partial, remote_target))
+    except core.RelayError:
+        raise
+    except OSError as exc:
+        raise core.RelayError(f"Не удалось переименовать временный удалённый файл: {exc}") from exc
+
+    final_attrs = _timed_call(meta, timeout_seconds, lambda: _remote_stat_regular(sftp, remote_target))
+    final_size = int(getattr(final_attrs, "st_size", 0) or 0)
+    if final_size != total_size:
+        raise core.RelayError(
+            f"После финального переименования размер удалённого файла неожиданно равен {final_size}, ожидалось {total_size}."
+        )
+    return {
+        "ok": True,
+        "local_path": meta["local_path"],
+        "remote_path": remote_target,
+        "bytes_uploaded": final_size,
+        "total_bytes": total_size,
+    }

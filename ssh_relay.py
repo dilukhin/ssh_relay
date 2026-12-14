@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import sys
@@ -593,10 +594,14 @@ def _upload_envelope(
     remaining: float,
     offset: int = 0,
     discard_partial: bool = False,
+    backend: str,
+    sha256: str | None = None,
 ) -> str:
     return relay_transfers.encode_transfer_path(
         str(local_path),
         kind="upload",
+        backend=backend,
+        sha256=sha256,
         phase=phase,
         total_size=total_size,
         idle_timeout=idle_timeout,
@@ -612,6 +617,12 @@ def upload_cmd(args: argparse.Namespace) -> int:
         session_name = validate_session_name(args.name)  # noqa: F405
         session = read_session(session_name)  # noqa: F405
         _require_transfer_daemon(session)
+        backend = args.backend
+        current_daemon = _version_tuple(session.get("version")) >= (0, 17, 0)
+        if not current_daemon:
+            if backend == "exec-stream":
+                raise RelayError("Для отправки через exec-stream нужен daemon 0.17.0 или новее. Перезапустите daemon.")
+            backend = "sftp"
         source = Path(args.local_path).expanduser().resolve(strict=False)
         if not source.is_file():
             raise RelayError(f"Локальный файл не найден или не является обычным файлом: {source}")  # noqa: F405
@@ -636,6 +647,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
             local_path=_upload_envelope(
                 source,
                 phase="probe",
+                backend=backend,
                 total_size=total_size,
                 idle_timeout=idle_timeout,
                 remaining=remaining,
@@ -645,6 +657,16 @@ def upload_cmd(args: argparse.Namespace) -> int:
             overwrite=bool(args.overwrite),
             create_dirs=bool(args.create_dirs),
         )
+        selected = probe.get("backend", "sftp")
+        if selected not in ("sftp", "exec-stream") or (backend != "auto" and selected != backend):
+            raise RelayError("Daemon подтвердил неожиданный способ отправки.")
+        connection = probe.get("upload_connection")
+        if current_daemon and (not isinstance(connection, str) or not connection):
+            raise RelayError("Daemon не подтвердил SSH-соединение для отправки. Перезапустите daemon.")
+        backend = selected
+        reason = " (сервер отклонил подсистему SFTP)" if probe.get("sftp_rejected") else ""
+        print(f"Способ отправки: {backend}{reason}", flush=True)
+        checksum = hashlib.sha256() if backend == "exec-stream" else None
         remote_partial = str(probe.get("partial_path") or "") or None
         partial_size = probe.get("partial_size")
         if probe.get("target_exists") and not args.overwrite:
@@ -662,8 +684,10 @@ def upload_cmd(args: argparse.Namespace) -> int:
             "upload",
             idle_timeout=idle_timeout,
             remaining=remaining,
+            expected_upload_connection=connection,
             local_path=_upload_envelope(
                 source,
+                backend=backend,
                 phase="begin",
                 total_size=total_size,
                 idle_timeout=idle_timeout,
@@ -697,8 +721,10 @@ def upload_cmd(args: argparse.Namespace) -> int:
                     "upload",
                     idle_timeout=idle_timeout,
                     remaining=remaining,
+                    expected_upload_connection=connection,
                     local_path=_upload_envelope(
                         source,
+                        backend=backend,
                         phase="chunk",
                         total_size=total_size,
                         idle_timeout=idle_timeout,
@@ -710,6 +736,8 @@ def upload_cmd(args: argparse.Namespace) -> int:
                     overwrite=bool(args.overwrite),
                     create_dirs=bool(args.create_dirs),
                 )
+                if checksum is not None:
+                    checksum.update(chunk)
                 expected_after = offset + len(chunk)
                 if int(response.get("bytes_uploaded", -1)) != expected_after:
                     raise RelayError("Daemon не подтвердил ожидаемый размер частичного удалённого файла.")  # noqa: F405
@@ -725,9 +753,12 @@ def upload_cmd(args: argparse.Namespace) -> int:
             "upload",
             idle_timeout=idle_timeout,
             remaining=remaining,
+            expected_upload_connection=connection,
             local_path=_upload_envelope(
                 source,
+                backend=backend,
                 phase="finish",
+                sha256=checksum.hexdigest() if checksum is not None else None,
                 total_size=total_size,
                 idle_timeout=idle_timeout,
                 remaining=remaining,
@@ -838,6 +869,10 @@ def build_parser() -> argparse.ArgumentParser:
     download_parser.set_defaults(handler=download_cmd)
 
     upload_parser = subparsers.choices["upload"]
+    upload_parser.add_argument(
+        "--backend", choices=("auto", "sftp", "exec-stream"), default="auto",
+        help="Способ отправки. auto выбирает exec-stream только при явном отказе SFTP до записи.",
+    )
     upload_parser.add_argument(
         "--idle-timeout",
         type=parse_positive_float_seconds,
