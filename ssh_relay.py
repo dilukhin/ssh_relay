@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.17.0"
+__version__ = "0.18.0"
 
 import argparse
 import base64
@@ -171,7 +171,20 @@ def print_job_status(result: dict[str, Any]) -> None:
     print(f"Возраст журнала: {log_age} с" if log_age >= 0 else "Возраст журнала: -")
 
 
+def windows_job_cmd(args: argparse.Namespace) -> int:
+    import ssh_relay_windows_jobs as windows_jobs
+
+    try:
+        session, _, timeout = _job_context(args)
+    except RelayError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return windows_jobs.run(args, session, timeout, request_daemon, RelayError)
+
+
 def job_start_cmd(args: argparse.Namespace) -> int:
+    if getattr(args, "windows", False):
+        return windows_job_cmd(args)
     try:
         session, job_name, response_timeout = _job_context(args)
         assert job_name is not None
@@ -221,6 +234,8 @@ def _job_status_request(session: dict[str, Any], job_name: str, response_timeout
 
 
 def job_status_cmd(args: argparse.Namespace) -> int:
+    if getattr(args, "windows", False):
+        return windows_job_cmd(args)
     try:
         session, job_name, response_timeout = _job_context(args)
         assert job_name is not None
@@ -233,6 +248,8 @@ def job_status_cmd(args: argparse.Namespace) -> int:
 
 
 def job_tail_cmd(args: argparse.Namespace) -> int:
+    if getattr(args, "windows", False):
+        return windows_job_cmd(args)
     try:
         session, job_name, response_timeout = _job_context(args)
         assert job_name is not None
@@ -253,6 +270,8 @@ def job_tail_cmd(args: argparse.Namespace) -> int:
 
 
 def job_wait_cmd(args: argparse.Namespace) -> int:
+    if getattr(args, "windows", False):
+        return windows_job_cmd(args)
     try:
         session, job_name, response_timeout = _job_context(args)
         assert job_name is not None
@@ -304,12 +323,20 @@ def job_wait_cmd(args: argparse.Namespace) -> int:
 
 
 def job_stop_cmd(args: argparse.Namespace) -> int:
+    if getattr(args, "windows", False):
+        return windows_job_cmd(args)
+    if getattr(args, "confirm_stop", None) is not None:
+        print("--confirm-stop требует --windows.", file=sys.stderr)
+        return 1
     try:
         session, job_name, response_timeout = _job_context(args)
         assert job_name is not None
         result = _run_job_control(
             session,
-            relay_jobs.build_job_stop_command(job_name, force=bool(args.force), grace_seconds=float(args.grace)),
+            relay_jobs.build_job_stop_command(
+                job_name, force=bool(args.force),
+                grace_seconds=relay_jobs.DEFAULT_STOP_GRACE if args.grace is None else float(args.grace),
+            ),
             response_timeout=response_timeout,
         )
     except (RelayError, ValueError) as exc:  # noqa: F405
@@ -899,7 +926,7 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser = job_subparsers.add_parser("start", help="Запустить detached длительную задачу.")
     add_session_name_argument(start_parser)  # noqa: F405
     start_parser.add_argument("--job", required=True, help="Безопасное имя задачи.")
-    start_parser.add_argument("remote_command", help="Неинтерактивная команда для удалённого Linux shell.")
+    start_parser.add_argument("remote_command", help="Команда Linux shell или имя программы из jobs.json при --windows.")
     start_parser.set_defaults(handler=job_start_cmd)
 
     status_parser = job_subparsers.add_parser("status", help="Показать сохранённое состояние длительной задачи.")
@@ -948,7 +975,7 @@ def build_parser() -> argparse.ArgumentParser:
     stop_parser.add_argument(
         "--grace",
         type=parse_nonnegative_float_seconds,
-        default=relay_jobs.DEFAULT_STOP_GRACE,
+        default=None,
         help=f"Ожидание после SIGTERM, по умолчанию {relay_jobs.DEFAULT_STOP_GRACE:g} с, максимум 60.",
     )
     stop_parser.add_argument(
@@ -956,6 +983,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="После неуспешного SIGTERM выполнить отдельную ступень SIGKILL.",
     )
+    stop_parser.add_argument("--confirm-stop", help="Windows: подтвердить остановку по полю instance.")
+    for command in (start_parser, status_parser, tail_parser, wait_parser, stop_parser):
+        command.add_argument("--windows", action="store_true", help="Использовать настроенный исполнитель Windows.")
     stop_parser.set_defaults(handler=job_stop_cmd)
 
     list_parser = job_subparsers.add_parser("list", help="Показать длительные задачи выбранной relay-сессии.")
