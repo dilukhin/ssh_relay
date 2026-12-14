@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 import hashlib
+import threading
 from typing import Any
 
 
@@ -103,6 +104,31 @@ class Client:
                 "remote_host_key_sha256": "SHA256:" + digest, "trusted_known_hosts": self.route.expected_sha256 is None,
                 "trust_source": "accepted_fingerprint" if self.route.expected_sha256 else "known_hosts"}
 
+    def check_reply(self, timeout: float) -> bool:
+        """Даже SSH_MSG_REQUEST_FAILURE подтверждает обратную связь с конечным ПК."""
+        transport = self.target.get_transport()
+        if transport is None:
+            return False
+        replied = threading.Event()
+
+        def probe():
+            try:
+                transport.global_request("keepalive@openssh.com", wait=True)
+                if transport.is_active():
+                    replied.set()
+            except Exception:
+                pass
+
+        worker = threading.Thread(target=probe, daemon=True)
+        worker.start()
+        worker.join(timeout)
+        if not replied.is_set():
+            # Закрываем внешний транспорт первым, чтобы разблокировать вложенный канал.
+            self.intermediary.close()
+            self.close()
+            return False
+        return True
+
     def close(self) -> None:
         # Каждая созданная часть закрывается и при ошибке другой части.
         for resource in (self.target, self.channel, self.intermediary):
@@ -124,22 +150,46 @@ def open_client(paramiko: Any, route: Route, *, target_host: str, target_port: i
     target = None
     channel = None
     try:
-        if route.expected_sha256:
-            class PinnedKey(paramiko.MissingHostKeyPolicy):
-                def missing_host_key(self, client, hostname, key):
-                    digest = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
-                    if "SHA256:" + digest != route.expected_sha256:
-                        raise ValueError("Ключ резервного VPS расходится с подтверждённым отпечатком.")
-            intermediary.set_missing_host_key_policy(PinnedKey())
-        else:
-            if route.known_hosts:
-                intermediary.load_system_host_keys(route.known_hosts)
+        class WrongKey(Exception):
+            pass
+
+        # Согласование алгоритма происходит до входа. На несовпадении ключа
+        # пробуем другой тип на новом соединении, не передавая данные входа.
+        disabled = set()
+        while True:
+            if route.expected_sha256:
+                class PinnedKey(paramiko.MissingHostKeyPolicy):
+                    def missing_host_key(self, client, hostname, key):
+                        digest = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
+                        if "SHA256:" + digest != route.expected_sha256:
+                            raise WrongKey(key.get_name())
+                intermediary.set_missing_host_key_policy(PinnedKey())
             else:
-                intermediary.load_system_host_keys()
-            intermediary.set_missing_host_key_policy(paramiko.RejectPolicy())
-        intermediary.connect(route.host, port=route.port, username=route.user,
-                             key_filename=via_identity, password=via_password, passphrase=via_passphrase,
-                             look_for_keys=False, allow_agent=False, timeout=10, banner_timeout=10, auth_timeout=10)
+                if route.known_hosts:
+                    intermediary.load_system_host_keys(route.known_hosts)
+                else:
+                    intermediary.load_system_host_keys()
+                intermediary.set_missing_host_key_policy(paramiko.RejectPolicy())
+            try:
+                options = {"disabled_algorithms": {"keys": sorted(disabled)}} if disabled else {}
+                intermediary.connect(route.host, port=route.port, username=route.user,
+                                     key_filename=via_identity, password=via_password, passphrase=via_passphrase,
+                                     look_for_keys=False, allow_agent=False, timeout=10, banner_timeout=10,
+                                     auth_timeout=10, **options)
+                break
+            except WrongKey as exc:
+                name = exc.args[0]
+                if name in disabled or len(disabled) >= 8:
+                    raise ValueError("Ключ резервного VPS расходится с подтверждённым отпечатком.") from None
+                disabled.add(name)
+                if name == "ssh-rsa":
+                    disabled.update(("rsa-sha2-256", "rsa-sha2-512"))
+                intermediary.close()
+                intermediary = paramiko.SSHClient()
+            except Exception as exc:
+                if disabled:
+                    raise ValueError("Не удалось подключиться с подтверждённым ключом VPS.") from exc
+                raise
         transport = intermediary.get_transport()
         if transport is None or not transport.is_active() or not transport.is_authenticated():
             raise ValueError("SSH-соединение с посредником не подтверждено.")

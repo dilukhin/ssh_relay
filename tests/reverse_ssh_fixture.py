@@ -11,7 +11,7 @@ from pathlib import Path
 import paramiko
 
 
-def bridge(left, right):
+def bridge(left, right, mute=None):
     """Два направления без shell и без сохранения передаваемых данных."""
     def pump(source, destination):
         try:
@@ -19,6 +19,8 @@ def bridge(left, right):
                 data = source.recv(32768)
                 if not data:
                     break
+                if mute is not None and destination is left and mute.is_set():
+                    continue
                 destination.sendall(data)
         except (OSError, EOFError, paramiko.SSHException):
             pass
@@ -113,6 +115,8 @@ class ReverseSSHFixture:
         self.reverse_transport = None
         self.forward_port = 0
         self.block_forward = False
+        self.mute = threading.Event()
+        self.extra_key = None
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
@@ -130,11 +134,13 @@ class ReverseSSHFixture:
             server = ForwardServer(self, transport)
             try:
                 transport.add_server_key(self.key)
+                if self.extra_key is not None:
+                    transport.add_server_key(self.extra_key)
                 transport.start_server(server=server)
                 while transport.is_active() and not self.stopped.is_set():
                     channel = transport.accept(0.1)
                     if channel is not None:
-                        bridge(channel, server.destinations[channel.get_id()])
+                        bridge(channel, server.destinations[channel.get_id()], self.mute)
             except (OSError, EOFError, paramiko.SSHException):
                 pass
             finally:

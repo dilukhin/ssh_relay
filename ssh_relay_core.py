@@ -17,7 +17,7 @@ __version__ = "0.6.0"
 import argparse
 import sqlite3
 import ssh_relay_route as relay_route
-from ssh_relay_peer_routes import PeerRoutes
+from ssh_relay_peer_routes import PeerRoutes, OfferUnavailable, RouteWithdrawn
 import ssh_relay_verified_identity as verified_identity_contract
 import ssh_relay_sudo_jobs as sudo_jobs_contract
 import hashlib
@@ -53,6 +53,8 @@ DEFAULT_RISKY_RECEIPT_PATH = "~/.local/state/agent-safe/changes.jsonl"
 DEFAULT_RECONNECT_WAIT = 30
 SSH_KEEPALIVE_INTERVAL = 30
 SSH_MONITOR_INTERVAL = 1
+SSH_PROBE_INTERVAL = 10
+SSH_PROBE_TIMEOUT = 10
 RECONNECT_DELAYS = (1, 2, 5, 10, 30)
 REQUIRED_SESSION_FIELDS = {
     "host": str,
@@ -883,13 +885,19 @@ def start_detached_daemon(args: argparse.Namespace) -> int:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("ab") as log:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.Popen(command, stdout=log, stderr=log, stdin=subprocess.DEVNULL, creationflags=creationflags)
+        child = subprocess.Popen(command, stdout=log, stderr=log, stdin=subprocess.DEVNULL, creationflags=creationflags)
 
-    deadline = time.monotonic() + 15
+    # Ограничиваем суммарное время запуска, включая перебор резервов.
+    deadline = time.monotonic() + (120 if route else 15)
     last_error = "daemon не успел создать активную сессию."
     while time.monotonic() < deadline:
         try:
+            if child.poll() is not None:
+                last_error = "Дочерний процесс завершился до запуска сессии."
+                break
             session = read_session(session_name)
+            if session.get("pid") != child.pid:
+                raise RelayError("Ожидание сессии запущенного процесса.")
             result = request_daemon(session, "status")
             if result.get("ok") and result.get("status") == "active":
                 print(f"Сессия {session_name} запущена в фоне: {format_session_target(session)}")
@@ -899,6 +907,15 @@ def start_detached_daemon(args: argparse.Namespace) -> int:
             last_error = str(exc)
         time.sleep(0.5)
 
+    # Не оставляем поздно запустившийся daemon после сообщения об ошибке.
+    # Используем только собственный Popen, никогда PID из файла сессии.
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
     print(f"Не удалось подтвердить запуск detached daemon: {last_error}", file=sys.stderr)
     print(f"Проверьте лог: {log_path}", file=sys.stderr)
     return 1
@@ -964,13 +981,6 @@ def daemon(args: argparse.Namespace) -> int:
             print(f"Файл ключа или сертификата не найден: {identity_path}", file=sys.stderr)
             return 1
         identity_file = str(identity_path)
-    if route is not None and route.identity_file:
-        via_path = Path(route.identity_file).expanduser()
-        if not via_path.is_file():
-            print(f"Файл ключа посредника не найден: {via_path}", file=sys.stderr)
-            return 1
-        via_identity = str(via_path)
-
     try:
         paramiko = load_paramiko()
     except RelayError as exc:
@@ -983,26 +993,42 @@ def daemon(args: argparse.Namespace) -> int:
     else:
         password = getpass.getpass(f"SSH-пароль для {args.user}@{args.host}: ")
 
-    if route is not None:
-        if via_identity:
-            if route.ask_key_passphrase:
-                via_passphrase = getpass.getpass(f"Passphrase SSH-ключа посредника {route.user}@{route.host}: ")
-        else:
-            via_password = getpass.getpass(f"SSH-пароль посредника {route.user}@{route.host}: ")
-
     try:
         peers = PeerRoutes(args, state_directory(), route) if route else None
     except (ValueError, OSError, sqlite3.Error) as exc:
         print(f"Не удалось прочитать параметры резервных VPS: {exc}", file=sys.stderr)
         return 2
 
-    def open_ssh_client() -> Any:
+    def open_ssh_client(*, initial=False, failed_route=None) -> Any:
         """Проверяет доступные пути, прежде чем передать SSH-соединение исполнителю."""
+        nonlocal via_password, via_passphrase, via_identity
         if peers is not None:
             errors = []
-            for choice, candidate in peers.candidates():
+            tried = set()
+            choices = peers.candidates()
+            choices.sort(key=lambda pair: pair[1] == failed_route)
+            while choices and len(tried) < 66:
+                choice, candidate = choices.pop(0)
+                if (choice, candidate) in tried:
+                    continue
+                tried.add((choice, candidate))
                 primary = choice == "primary"
                 try:
+                    if primary:
+                        if candidate.identity_file:
+                            via_path = Path(candidate.identity_file).expanduser()
+                            if not via_path.is_file():
+                                raise RelayError(f"Файл ключа посредника не найден: {via_path}")
+                            via_identity = str(via_path)
+                            if candidate.ask_key_passphrase and via_passphrase is None:
+                                if not initial:
+                                    raise RelayError("Для входа нужен интерактивный ввод passphrase.")
+                                via_passphrase = getpass.getpass(
+                                    f"Passphrase SSH-ключа посредника {candidate.user}@{candidate.host}: ")
+                        elif via_password is None:
+                            if not initial:
+                                raise RelayError("Для входа нужен интерактивный ввод пароля.")
+                            via_password = getpass.getpass(f"SSH-пароль посредника {candidate.user}@{candidate.host}: ")
                     connected = relay_route.open_client(
                         paramiko, candidate, target_host=args.host, target_port=args.port,
                         target_user=args.user, target_known_hosts=args.known_hosts,
@@ -1016,6 +1042,12 @@ def daemon(args: argparse.Namespace) -> int:
                     continue
                 try:
                     peers.connected(connected, choice)
+                except (OfferUnavailable, RouteWithdrawn) as exc:
+                    connected.close()
+                    errors.append(f"{candidate.host}:{candidate.port} ({exc})")
+                    if isinstance(exc, RouteWithdrawn):
+                        choices = peers.candidates()
+                    continue
                 except Exception:
                     connected.close()
                     raise
@@ -1049,7 +1081,7 @@ def daemon(args: argparse.Namespace) -> int:
             raise
 
     try:
-        client = open_ssh_client()
+        client = open_ssh_client(initial=True)
     except Exception as exc:
         password = None
         passphrase = None
@@ -1296,7 +1328,7 @@ def daemon(args: argparse.Namespace) -> int:
                 flush=True,
             )
             try:
-                new_client = open_ssh_client()
+                new_client = open_ssh_client(failed_route=getattr(candidate, "route", None))
             except Exception as exc:
                 if stop_event.is_set():
                     return
@@ -1348,6 +1380,7 @@ def daemon(args: argparse.Namespace) -> int:
     def connection_monitor() -> None:
         """Контролирует состояние транспорта между локальными запросами."""
         next_gc = time.monotonic() + 60
+        next_probe = time.monotonic() + SSH_PROBE_INTERVAL
         while not stop_event.wait(SSH_MONITOR_INTERVAL):
             if time.monotonic() >= next_gc:
                 replay_store.gc()
@@ -1355,6 +1388,10 @@ def daemon(args: argparse.Namespace) -> int:
             candidate = current_client()
             if not client_is_active(candidate):
                 mark_connection_lost()
+            elif peers is not None and time.monotonic() >= next_probe:
+                if not candidate.check_reply(SSH_PROBE_TIMEOUT) and current_client() is candidate:
+                    mark_connection_lost("Не получен ответ на контрольный запрос SSH.")
+                next_probe = time.monotonic() + SSH_PROBE_INTERVAL
 
     def cleanup() -> None:
         nonlocal cleanup_done, sudo_password, password, passphrase, connection_state, via_password, via_passphrase

@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from contextlib import closing
 import ipaddress
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -103,6 +104,39 @@ def describe_changes(old, new):
     return ", ".join(parts) or "изменился порядок маршрутов: " + ", ".join(after)
 
 
+class RouteWithdrawn(ValueError):
+    """Решение сохранено, но прежний канал больше не разрешён."""
+
+
+class OfferUnavailable(Exception):
+    """Потеря транспорта во время получения объявления."""
+
+
+def known_fingerprints(primary, host, port):
+    import paramiko
+
+    explicit = getattr(primary, "known_hosts", None)
+    keys = paramiko.HostKeys()
+    try:
+        keys.load(explicit or str(Path.home() / ".ssh" / "known_hosts"))
+    except FileNotFoundError:
+        if explicit:
+            raise
+        return set()
+    name = host if port == 22 else endpoint(host, port)
+    return {"SHA256:" + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
+            for key in (keys.lookup(name) or {}).values()}
+
+
+def allowed(choice, route, routes):
+    return choice == "primary" or any(
+        choice == "peer:" + r["id"] and (r["host"], r["port"]) == (route.host, route.port)
+        and r["sha256"] == route.expected_sha256
+        and (r["forward_host"], r["forward_port"]) == (route.target_host, route.target_port)
+        for r in routes
+    )
+
+
 class PeerRoutes:
     def __init__(self, args, folder, primary):
         self.primary = primary
@@ -144,10 +178,20 @@ class PeerRoutes:
         return sorted(choices, key=lambda pair: pair[0] != last)
 
     def connected(self, client, choice):
-        offer = read_offer(client)
+        import paramiko
+
+        try:
+            offer = read_offer(client)
+        except (EOFError, ConnectionError, TimeoutError, paramiko.SSHException) as exc:
+            raise OfferUnavailable("Обрыв при чтении списка VPS.") from exc
+        except Exception as exc:
+            transport = client.get_transport() if hasattr(client, "get_transport") else None
+            if transport is not None and not transport.is_active():
+                raise OfferUnavailable("Соединение с ПК потеряно.") from exc
+            raise
         identity = client.intermediary_identity()
         if not identity:
-            raise ValueError("Посредник недоступен при проверке списка.")
+            raise OfferUnavailable("Посредник недоступен при проверке списка.")
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             routes, history, _ = self.snapshot(db)
@@ -159,22 +203,21 @@ class PeerRoutes:
                 if choice != "primary":
                     raise
                 addr = "manual:" + client.route.host + ":" + str(client.route.port)
-            if choice != "primary" and not any(
-                choice == "peer:" + r["id"] and endpoint(r["host"], r["port"]) == addr
-                and r["sha256"] == client.route.expected_sha256
-                and (r["forward_host"], r["forward_port"]) == (client.route.target_host, client.route.target_port)
-                for r in routes
-            ):
-                raise ValueError("Разрешение на выбранный маршрут изменилось во время подключения.")
+            if not allowed(choice, client.route, routes):
+                raise RouteWithdrawn("Разрешение на выбранный маршрут изменилось во время подключения.")
             actual = identity["remote_host_key_sha256"]
             history.setdefault(addr, actual)
             if offer is not None and self.mode != "ignore":
                 for r in offer:
                     address = endpoint(r["host"], r["port"])
                     previous = {history.get(address), history.get("id:" + r["id"])}
+                    if address not in history:
+                        known = known_fingerprints(self.primary, r["host"], r["port"])
+                        if r["sha256"] not in known:
+                            previous.update(known)
                     if address == addr:
                         previous.add(actual)
-                    for old in previous - {None, r["sha256"]}:
+                    for old in sorted(previous - {None, r["sha256"]}):
                         if self.mode != "accept" or [r["id"], old, r["sha256"]] not in self.confirm:
                             raise ValueError(f"Смена ключа {r['id']}: {old} → {r['sha256']}. "
                                              "Требуется отдельное подтверждение --confirm-peer-key.")
@@ -185,5 +228,8 @@ class PeerRoutes:
                 for r in routes:
                     history[endpoint(r["host"], r["port"])] = r["sha256"]
                     history["id:" + r["id"]] = r["sha256"]
+            valid = allowed(choice, client.route, routes)
             db.execute("INSERT OR REPLACE INTO peers VALUES (?, ?, ?, ?)",
-                       (self.target, json.dumps(routes), json.dumps(history), choice))
+                       (self.target, json.dumps(routes), json.dumps(history), choice if valid else ""))
+        if not valid:
+            raise RouteWithdrawn("Принятый список больше не разрешает текущий маршрут.")

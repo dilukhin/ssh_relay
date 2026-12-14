@@ -105,3 +105,37 @@ class PeerPolicyTests(unittest.TestCase):
         with patch.object(peers, "read_offer", side_effect=PermissionError), self.assertRaises(PermissionError):
             p.connected(self.client, "primary")
         self.exchange([self.a])
+
+    def test_known_hosts_first_offer_and_explicit_rotation(self):
+        import paramiko
+        key = paramiko.RSAKey.generate(2048)
+        known = paramiko.HostKeys()
+        self.primary.known_hosts = str(self.folder / "via_hosts")
+        self.b["port"] = 2200
+        known.add(known.hash_host("[b.example]:2200"), key.get_name(), key)
+        known.save(self.primary.known_hosts)
+        old = "SHA256:" + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
+        with self.assertRaisesRegex(ValueError, "Смена ключа"):
+            self.exchange([self.b], "accept")
+        self.exchange([self.b], "accept", ["B", old, self.b["sha256"]])
+        self.exchange([self.b])
+
+    def test_active_route_withdrawn_or_rotated_by_current_offer(self):
+        self.args.peer_login = [["b.example", "22", "local-user", "local-key"]]
+        for offer in ([], [dict(self.b, sha256=digest("new"))]):
+            manager = self.exchange([self.b], "accept")
+            manager.confirm = [["B", self.b["sha256"], digest("new")]]
+            candidate = dict(manager.candidates())["peer:B"]
+            connecting = SimpleNamespace(route=candidate, intermediary_identity=lambda: {
+                "remote_host_key_sha256": self.b["sha256"]})
+            with patch.object(peers, "read_offer", return_value=offer), self.assertRaises(peers.RouteWithdrawn):
+                manager.connected(connecting, "peer:B")
+            self.exchange(offer)
+            self.assertNotIn(candidate, dict(manager.candidates()).values())
+
+    def test_offer_timeout_distinct_from_invalid_offer(self):
+        p = self.exchange([self.a], "accept")
+        for error in (TimeoutError(), EOFError(), ConnectionResetError()):
+            with patch.object(peers, "read_offer", side_effect=error), self.assertRaises(peers.OfferUnavailable):
+                p.connected(self.client, "primary")
+        self.exchange([self.a])

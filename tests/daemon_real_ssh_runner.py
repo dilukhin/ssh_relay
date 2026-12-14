@@ -21,6 +21,18 @@ def main() -> int:
     core.DEFAULT_RECONNECT_WAIT = 2
     core.RECONNECT_DELAYS = (0.10, 0.10, 0.20, 0.20)
     core.SSH_MONITOR_INTERVAL = 0.05
+    if os.environ.get("SSH_RELAY_TEST_PROBE"):
+        core.SSH_PROBE_INTERVAL = 0.4
+        core.SSH_PROBE_TIMEOUT = 0.8
+    if os.environ.get("SSH_RELAY_TEST_LOSE_OFFER"):
+        import ssh_relay_peer_routes as peers
+        read = peers.read_offer
+
+        def read_offer(client):
+            if not client.route.expected_sha256:
+                raise TimeoutError
+            return read(client)
+        peers.read_offer = read_offer
 
     import ssh_relay
 

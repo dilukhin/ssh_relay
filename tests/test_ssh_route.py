@@ -229,7 +229,7 @@ if paramiko is not None:
             self.start_daemon()
             self.assertTrue(self.exec("test:real-success")["ok"])
 
-        def exercise_peer_failover(self, total_loss):
+        def exercise_peer_failover(self, total_loss, mute=False, lose_offer=False):
             provenance = patch.dict(os.environ, {"SSH_RELAY_SOURCE_SHA": os.environ.get("SSH_RELAY_SOURCE_SHA", "a" * 40)})
             provenance.start()
             self.addCleanup(provenance.stop)
@@ -237,6 +237,7 @@ if paramiko is not None:
             backup = ReverseSSHFixture(backup_key, self.server.port)
             backup.start(Path(self.tmp.name) / "backup-known-hosts")
             self.addCleanup(backup.stop)
+            backup.extra_key = paramiko.ECDSAKey.generate()
             login_key = paramiko.RSAKey.generate(2048)
             backup.reverse_key = login_key
             identity = Path(self.tmp.name) / "backup-identity"
@@ -250,13 +251,24 @@ if paramiko is not None:
             offer.write_text(json.dumps({"version": 1, "routes": [route_b]}))
             self.overrides["SSH_RELAY_TEST_PEER_OPTIONS"] = json.dumps([
                 "--peer-routes=accept", "--peer-login", "127.0.0.1", str(backup.port), "via-user", str(identity)])
+            if mute:
+                self.overrides["SSH_RELAY_TEST_PROBE"] = "1"
             self.start_daemon()
             before = self.verified_preflight()
+            if lose_offer:
+                self.stop_daemon()
+                self.overrides["SSH_RELAY_TEST_LOSE_OFFER"] = "1"
+                self.start_daemon()
+                self.assertEqual(backup.port, self.status()["ssh_route"]["via_port"])
+                return
             original = self.server.execute_command
 
             def lose_primary(channel, command):
                 if command == "test:peer-lost-result":
-                    if total_loss:
+                    if mute:
+                        self.forward.mute.set()
+                        original(channel, "test:real-success")
+                    elif total_loss:
                         self.forward.stop()
                     else:
                         self.forward.listener.close()
@@ -279,8 +291,18 @@ if paramiko is not None:
             self.assertTrue(self.exec("test:real-success")["ok"])
             self.assertEqual(1, self.server.commands.count("test:peer-lost-result"))
             self.stop_daemon()
+            if mute:
+                options = json.loads(self.overrides["SSH_RELAY_TEST_PEER_OPTIONS"])
+                options.extend(["--via-identity-file", str(Path(self.tmp.name) / "missing-key")])
+                self.overrides["SSH_RELAY_TEST_PEER_OPTIONS"] = json.dumps(options)
             self.start_daemon()
             self.assertEqual(backup.port, self.status()["ssh_route"]["via_port"])
+
+        def test_peer_failover_missing_replies_with_open_tcp(self):
+            self.exercise_peer_failover(False, mute=True)
+
+        def test_peer_failover_during_offer(self):
+            self.exercise_peer_failover(False, lose_offer=True)
 
         def test_peer_failover_operator_loses_primary(self):
             self.exercise_peer_failover(False)
