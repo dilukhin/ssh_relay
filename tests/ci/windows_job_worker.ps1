@@ -32,3 +32,38 @@ foreach ($name in 'ok', 'fail') {
     $exitCode = $LASTEXITCODE
     Write-Receipt $name @{ state = 'completed'; sid = $identity.User.Value; exit_code = $exitCode }
 }
+
+# Одноразовый опыт: данные из файлов никогда не становятся командами.
+$deadline = [DateTime]::UtcNow.AddSeconds(90)
+while (!(Test-Path -LiteralPath (Join-Path $Spool 'cancel.request'))) {
+    if ([DateTime]::UtcNow -ge $deadline) { throw 'Не получен запрос на опыт отмены' }
+    Start-Sleep -Milliseconds 150
+}
+$instance = [guid]::NewGuid().ToString('N')
+$program = Join-Path $PSHOME 'powershell.exe'
+$arguments = '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 90"'
+$other = [Diagnostics.Process]::Start($program, $arguments)
+$owned = $null
+try {
+    $owned = [Diagnostics.Process]::Start($program, $arguments)
+    # Сохраняем дескриптор своего процесса до получения запроса отмены.
+    $null = $owned.Handle
+    $null = $other.Handle
+    $stop = Join-Path $Spool ("stop-" + $instance + ".request")
+    Write-Receipt 'cancel' @{ state = 'running'; sid = $identity.User.Value; instance = $instance }
+    $deadline = [DateTime]::UtcNow.AddSeconds(65)
+    while (!(Test-Path -LiteralPath $stop)) {
+        if ($owned.HasExited -or [DateTime]::UtcNow -ge $deadline) { throw 'Не подтверждена адресная отмена' }
+        Start-Sleep -Milliseconds 150
+    }
+    $owned.Kill()
+    if (!$owned.WaitForExit(5000) -or $other.HasExited) { throw 'Нарушена изоляция отмены' }
+    Write-Receipt 'cancel' @{ state = 'stopped'; sid = $identity.User.Value; instance = $instance; other_alive = $true }
+} finally {
+    foreach ($child in @($owned, $other)) {
+        if ($null -ne $child) {
+            if (!$child.HasExited) { $child.Kill(); $null = $child.WaitForExit(5000) }
+            $child.Dispose()
+        }
+    }
+}

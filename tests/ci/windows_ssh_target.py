@@ -88,7 +88,7 @@ def probe_windows_job(cli, via, generation):
         invoke("cleanup")
 
 
-def verify_scheduled_worker(cli, via, generation, env):
+def verify_scheduled_worker(cli, via, generation, env, restart):
     spool = os.environ["RELAY_WINDOWS_JOB_SPOOL"]
     sid = os.environ["RELAY_WINDOWS_JOB_SID"]
 
@@ -141,8 +141,20 @@ def verify_scheduled_worker(cli, via, generation, env):
 
     interrupted = wait_receipt("fail", lambda entry: entry["state"] == "completed")
     assert interrupted["exit_code"] == 7, interrupted
+    # Повторный запуск локального daemon не выдаёт нового разрешения на старт.
+    submit("cancel")
+    running = wait_receipt("cancel", lambda entry: entry["state"] == "running")
+    instance = running["instance"]
+    assert len(instance) == 32 and all(ch in "0123456789abcdef" for ch in instance)
+    submit("stop-invalid")
+    restart()
+    restored = wait_receipt("cancel", lambda entry: True)
+    assert restored["state"] == "running" and restored["instance"] == instance
+    submit("stop-" + instance)
+    stopped = wait_receipt("cancel", lambda entry: entry["state"] == "stopped")
+    assert stopped["instance"] == instance and stopped["other_alive"] is True
     print(json.dumps({"scheduled_worker": {"exit_codes": [0, 7], "same_user": True,
-                                           "ssh_generation_changed": True}}, ensure_ascii=False), flush=True)
+                                           "ssh_generation_changed": True, "daemon_restart": True, "targeted_stop": True}}, ensure_ascii=False), flush=True)
 
 
 def verify_route(root, port):
@@ -227,7 +239,22 @@ def verify_route(root, port):
         cli("exec", "cmd.exe /d /c if exist ssh-relay-57.bin exit /b 9")
         if os.environ.get("RELAY_WINDOWS_JOB_PROBE") == "1":
             generation = status["verified_identity"]["connection_generation"]
-            verify_scheduled_worker(cli, via, generation, env)
+            def restart():
+                nonlocal relay
+                cli("stop")
+                relay.wait(timeout=10)
+                assert not session_file.exists()
+                relay = subprocess.Popen([sys.executable, "-c", launcher, *daemon_args], cwd=ROOT, env=env,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+                deadline = time.monotonic() + 15
+                while not session_file.exists() and relay.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                new = json.loads(cli("status", "--json"))["verified_identity"]
+                assert new["daemon_instance_id"] != status["verified_identity"]["daemon_instance_id"]
+                assert new["remote_host_key_sha256"] == fingerprint(target_key)
+                assert new["remote_user"] == status["verified_identity"]["remote_user"]
+
+            verify_scheduled_worker(cli, via, generation, env, restart)
             probe_windows_job(cli, via, json.loads(cli("status", "--json"))["verified_identity"]["connection_generation"])
         cli("stop")
         relay.wait(timeout=10)

@@ -285,23 +285,42 @@ class DetachedDaemonReliabilityTests(unittest.TestCase):
             self.assertEqual(2, core.start_detached_daemon(self.args("--enable-sudo")))
 
     def test_detached_success_confirms_active_session(self) -> None:
-        session = {"user": "donpedro", "host": "198.51.100.42", "port": 22}
+        session = {"pid": 42, "user": "donpedro", "host": "198.51.100.42", "port": 22}
         with patch.object(core, "check_existing_session", return_value=False), patch.object(
             core.subprocess, "Popen"
         ) as popen, patch.object(core, "read_session", return_value=session), patch.object(
             core, "request_daemon", return_value={"ok": True, "status": "active"}
         ), patch.object(core.time, "monotonic", side_effect=[100.0, 100.1]), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            popen.return_value.poll.return_value = None
+            popen.return_value.pid = 42
             self.assertEqual(0, core.start_detached_daemon(self.args("--known-hosts", "known_hosts")))
         command = popen.call_args.args[0]
         self.assertIn("--known-hosts", command)
         self.assertIn("known_hosts", command)
         self.assertIn("запущена в фоне", stdout.getvalue())
 
+    def test_detached_waits_for_slow_backup(self):
+        with patch.object(core, "check_existing_session", return_value=False), patch.object(
+            core.subprocess, "Popen"
+        ) as popen, patch.object(core, "read_session", side_effect=[
+            core.RelayError("Ожидание"), {"pid": 42, "user":"donpedro", "host":"pc", "port":22}
+        ]), patch.object(core, "request_daemon", return_value={"ok": True, "status": "active"}), patch.object(
+            core.time, "monotonic", side_effect=[100.0, 100.1, 116.5]
+        ), patch.object(core.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            popen.return_value.poll.return_value = None
+            popen.return_value.pid = 42
+            self.assertEqual(0, core.start_detached_daemon(self.args(
+                "--via-host", "a", "--via-user", "operator", "--via-target-port", "2222", "--via-identity-file", "key")))
+            popen.return_value.terminate.assert_not_called()
+
     def test_detached_timeout_does_not_claim_success(self) -> None:
         with patch.object(core, "check_existing_session", return_value=False), patch.object(
             core.subprocess, "Popen"
-        ), patch.object(core.time, "monotonic", side_effect=[100.0, 116.0]), contextlib.redirect_stderr(io.StringIO()) as stderr:
+        ) as popen, patch.object(core.time, "monotonic", side_effect=[100.0, 116.0]), contextlib.redirect_stderr(io.StringIO()) as stderr:
+            popen.return_value.poll.return_value = None
             self.assertEqual(1, core.start_detached_daemon(self.args()))
+            popen.return_value.terminate.assert_called_once()
+            popen.return_value.wait.assert_called_once()
         self.assertIn("Не удалось подтвердить запуск detached daemon", stderr.getvalue())
 
 
