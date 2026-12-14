@@ -306,7 +306,7 @@ class DetachedDaemonReliabilityTests(unittest.TestCase):
             core.RelayError("Ожидание"), {"pid": 42, "user":"donpedro", "host":"pc", "port":22}
         ]), patch.object(core, "request_daemon", return_value={"ok": True, "status": "active"}), patch.object(
             core.time, "monotonic", side_effect=[100.0, 100.1, 116.5]
-        ), patch.object(core.time, "sleep"):
+        ), patch.object(core.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
             popen.return_value.poll.return_value = None
             popen.return_value.pid = 42
             self.assertEqual(0, core.start_detached_daemon(self.args(
