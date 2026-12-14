@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
-__version__ = "0.16.0"
+__version__ = "0.18.0"
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import sys
@@ -17,6 +18,7 @@ from typing import Any
 import ssh_relay_replay_cli as relay_replay_cli
 import ssh_relay_core as _core
 import ssh_relay_jobs as relay_jobs
+import ssh_relay_windows_jobs as windows_jobs
 import ssh_relay_verified_identity as verified_identity
 import ssh_relay_sudo_jobs as sudo_jobs
 import ssh_relay_session as relay_session
@@ -170,7 +172,18 @@ def print_job_status(result: dict[str, Any]) -> None:
     print(f"Возраст журнала: {log_age} с" if log_age >= 0 else "Возраст журнала: -")
 
 
+def windows_job_cmd(args: argparse.Namespace) -> int:
+    try:
+        session, _, timeout = _job_context(args)
+    except RelayError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return windows_jobs.run(args, session, timeout, request_daemon, RelayError)
+
+
 def job_start_cmd(args: argparse.Namespace) -> int:
+    if getattr(args, "windows", False):
+        return windows_job_cmd(args)
     try:
         session, job_name, response_timeout = _job_context(args)
         assert job_name is not None
@@ -220,6 +233,8 @@ def _job_status_request(session: dict[str, Any], job_name: str, response_timeout
 
 
 def job_status_cmd(args: argparse.Namespace) -> int:
+    if getattr(args, "windows", False):
+        return windows_job_cmd(args)
     try:
         session, job_name, response_timeout = _job_context(args)
         assert job_name is not None
@@ -232,6 +247,8 @@ def job_status_cmd(args: argparse.Namespace) -> int:
 
 
 def job_tail_cmd(args: argparse.Namespace) -> int:
+    if getattr(args, "windows", False):
+        return windows_job_cmd(args)
     try:
         session, job_name, response_timeout = _job_context(args)
         assert job_name is not None
@@ -252,6 +269,8 @@ def job_tail_cmd(args: argparse.Namespace) -> int:
 
 
 def job_wait_cmd(args: argparse.Namespace) -> int:
+    if getattr(args, "windows", False):
+        return windows_job_cmd(args)
     try:
         session, job_name, response_timeout = _job_context(args)
         assert job_name is not None
@@ -303,12 +322,17 @@ def job_wait_cmd(args: argparse.Namespace) -> int:
 
 
 def job_stop_cmd(args: argparse.Namespace) -> int:
+    if getattr(args, "windows", False):
+        return windows_job_cmd(args)
+    if getattr(args, "confirm_stop", None) is not None:
+        print("--confirm-stop требует --windows.", file=sys.stderr)
+        return 1
     try:
         session, job_name, response_timeout = _job_context(args)
         assert job_name is not None
         result = _run_job_control(
             session,
-            relay_jobs.build_job_stop_command(job_name, force=bool(args.force), grace_seconds=float(args.grace)),
+            relay_jobs.build_job_stop_command(job_name, force=bool(args.force), grace_seconds=relay_jobs.DEFAULT_STOP_GRACE if args.grace is None else float(args.grace)),
             response_timeout=response_timeout,
         )
     except (RelayError, ValueError) as exc:  # noqa: F405
@@ -593,10 +617,14 @@ def _upload_envelope(
     remaining: float,
     offset: int = 0,
     discard_partial: bool = False,
+    backend: str,
+    sha256: str | None = None,
 ) -> str:
     return relay_transfers.encode_transfer_path(
         str(local_path),
         kind="upload",
+        backend=backend,
+        sha256=sha256,
         phase=phase,
         total_size=total_size,
         idle_timeout=idle_timeout,
@@ -612,6 +640,12 @@ def upload_cmd(args: argparse.Namespace) -> int:
         session_name = validate_session_name(args.name)  # noqa: F405
         session = read_session(session_name)  # noqa: F405
         _require_transfer_daemon(session)
+        backend = args.backend
+        current_daemon = _version_tuple(session.get("version")) >= (0, 17, 0)
+        if not current_daemon:
+            if backend == "exec-stream":
+                raise RelayError("Для отправки через exec-stream нужен daemon 0.17.0 или новее. Перезапустите daemon.")
+            backend = "sftp"
         source = Path(args.local_path).expanduser().resolve(strict=False)
         if not source.is_file():
             raise RelayError(f"Локальный файл не найден или не является обычным файлом: {source}")  # noqa: F405
@@ -636,6 +670,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
             local_path=_upload_envelope(
                 source,
                 phase="probe",
+                backend=backend,
                 total_size=total_size,
                 idle_timeout=idle_timeout,
                 remaining=remaining,
@@ -645,6 +680,16 @@ def upload_cmd(args: argparse.Namespace) -> int:
             overwrite=bool(args.overwrite),
             create_dirs=bool(args.create_dirs),
         )
+        selected = probe.get("backend", "sftp")
+        if selected not in ("sftp", "exec-stream") or (backend != "auto" and selected != backend):
+            raise RelayError("Daemon подтвердил неожиданный способ отправки.")
+        connection = probe.get("upload_connection")
+        if current_daemon and (not isinstance(connection, str) or not connection):
+            raise RelayError("Daemon не подтвердил SSH-соединение для отправки. Перезапустите daemon.")
+        backend = selected
+        reason = " (сервер отклонил подсистему SFTP)" if probe.get("sftp_rejected") else ""
+        print(f"Способ отправки: {backend}{reason}", flush=True)
+        checksum = hashlib.sha256() if backend == "exec-stream" else None
         remote_partial = str(probe.get("partial_path") or "") or None
         partial_size = probe.get("partial_size")
         if probe.get("target_exists") and not args.overwrite:
@@ -662,8 +707,10 @@ def upload_cmd(args: argparse.Namespace) -> int:
             "upload",
             idle_timeout=idle_timeout,
             remaining=remaining,
+            expected_upload_connection=connection,
             local_path=_upload_envelope(
                 source,
+                backend=backend,
                 phase="begin",
                 total_size=total_size,
                 idle_timeout=idle_timeout,
@@ -697,8 +744,10 @@ def upload_cmd(args: argparse.Namespace) -> int:
                     "upload",
                     idle_timeout=idle_timeout,
                     remaining=remaining,
+                    expected_upload_connection=connection,
                     local_path=_upload_envelope(
                         source,
+                        backend=backend,
                         phase="chunk",
                         total_size=total_size,
                         idle_timeout=idle_timeout,
@@ -710,6 +759,8 @@ def upload_cmd(args: argparse.Namespace) -> int:
                     overwrite=bool(args.overwrite),
                     create_dirs=bool(args.create_dirs),
                 )
+                if checksum is not None:
+                    checksum.update(chunk)
                 expected_after = offset + len(chunk)
                 if int(response.get("bytes_uploaded", -1)) != expected_after:
                     raise RelayError("Daemon не подтвердил ожидаемый размер частичного удалённого файла.")  # noqa: F405
@@ -725,9 +776,12 @@ def upload_cmd(args: argparse.Namespace) -> int:
             "upload",
             idle_timeout=idle_timeout,
             remaining=remaining,
+            expected_upload_connection=connection,
             local_path=_upload_envelope(
                 source,
+                backend=backend,
                 phase="finish",
+                sha256=checksum.hexdigest() if checksum is not None else None,
                 total_size=total_size,
                 idle_timeout=idle_timeout,
                 remaining=remaining,
@@ -839,6 +893,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     upload_parser = subparsers.choices["upload"]
     upload_parser.add_argument(
+        "--backend", choices=("auto", "sftp", "exec-stream"), default="auto",
+        help="Способ отправки. auto выбирает exec-stream только при явном отказе SFTP до записи.",
+    )
+    upload_parser.add_argument(
         "--idle-timeout",
         type=parse_positive_float_seconds,
         default=relay_transfers.DEFAULT_IDLE_TIMEOUT,
@@ -864,7 +922,7 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser = job_subparsers.add_parser("start", help="Запустить detached длительную задачу.")
     add_session_name_argument(start_parser)  # noqa: F405
     start_parser.add_argument("--job", required=True, help="Безопасное имя задачи.")
-    start_parser.add_argument("remote_command", help="Неинтерактивная команда для удалённого Linux shell.")
+    start_parser.add_argument("remote_command", help="Команда Linux shell или имя программы из jobs.json при --windows.")
     start_parser.set_defaults(handler=job_start_cmd)
 
     status_parser = job_subparsers.add_parser("status", help="Показать сохранённое состояние длительной задачи.")
@@ -913,7 +971,7 @@ def build_parser() -> argparse.ArgumentParser:
     stop_parser.add_argument(
         "--grace",
         type=parse_nonnegative_float_seconds,
-        default=relay_jobs.DEFAULT_STOP_GRACE,
+        default=None,
         help=f"Ожидание после SIGTERM, по умолчанию {relay_jobs.DEFAULT_STOP_GRACE:g} с, максимум 60.",
     )
     stop_parser.add_argument(
@@ -921,6 +979,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="После неуспешного SIGTERM выполнить отдельную ступень SIGKILL.",
     )
+    stop_parser.add_argument("--confirm-stop", help="Windows: подтвердить остановку по полю instance.")
+    for command in (start_parser, status_parser, tail_parser, wait_parser, stop_parser):
+        command.add_argument("--windows", action="store_true", help="Использовать настроенный исполнитель Windows.")
     stop_parser.set_defaults(handler=job_stop_cmd)
 
     list_parser = job_subparsers.add_parser("list", help="Показать длительные задачи выбранной relay-сессии.")

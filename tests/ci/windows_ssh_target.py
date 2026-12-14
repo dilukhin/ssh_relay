@@ -39,98 +39,78 @@ def wait_server(port):
     raise RuntimeError("Испытательный Windows OpenSSH Server не открыл локальный порт.")
 
 
-def probe_windows_job(cli, via, generation):
-    lines = Path(__file__).with_name("windows_job_probe.ps1").read_text(encoding="utf-8").splitlines()
-    script = "\n".join(line.strip() for line in lines if not line.lstrip().startswith("#"))
-    def invoke(mode):
-        text = f"$Mode = '{mode}'\n" + script
-        command = base64.b64encode(text.encode("utf-16le")).decode("ascii")
-        return cli("exec", f"powershell.exe -NoProfile -NonInteractive -EncodedCommand {command}")
+def verify_windows_jobs(cli, via, generation, env, restart, direct_hosts, port):
+    def job(op, name, *args, code=0):
+        return json.loads(cli("job", op, "--windows", "--job", name, *args, code=code))
 
-    def observe():
-        deadline = time.monotonic() + 12
-        while True:
-            outcome = json.loads(invoke("observe"))
-            if outcome["process_receipt"] == "exit=7" or time.monotonic() >= deadline:
-                return outcome
+    def ready(previous):
+        import sqlite3
+        path = Path(env["RELAY_WINDOWS_JOB_SPOOL"]) / "jobs.db"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if path.exists():
+                db = sqlite3.connect(path)
+                try:
+                    row = db.execute("SELECT epoch,sid,beat FROM worker").fetchone()
+                    if row and row[0] != previous and row[2]:
+                        assert row[1] == env["RELAY_WINDOWS_JOB_SID"]
+                        return row[0]
+                except sqlite3.OperationalError:
+                    pass
+                finally:
+                    db.close()
             time.sleep(0.25)
+        raise AssertionError("Исполнитель Windows не запустился.")
 
-    try:
-        control_start = json.loads(invoke("start"))
-        if not control_start["started"]:
-            print(json.dumps({"windows_job_probe": control_start}, ensure_ascii=False))
-            return
-        control = observe()
-        if control["process_receipt"] != "exit=7":
-            print(json.dumps({"windows_job_probe": control_start, "without_disconnect": control},
-                             ensure_ascii=False), flush=True)
-            return
-        invoke("cleanup")
+    # Отдельная консоль имитирует ручной запуск владельцем. Все запросы job идут через relay.
+    with paramiko.SSHClient() as console:
+        console.load_system_host_keys(str(direct_hosts))
+        console.connect("127.0.0.1", port=port, username=env["RELAY_TEST_TARGET_ACCOUNT"],
+                        password=env["RELAY_TEST_TARGET_PASSWORD"], look_for_keys=False,
+                        allow_agent=False, timeout=10)
+        with console.open_sftp() as sftp:
+            sftp.mkdir("ssh_relay_jobs")
+            with sftp.open("ssh_relay_jobs/job.cmd", "wb") as file:
+                file.write(('@echo off\r\n"' + sys.executable + '" -I "' +
+                            env["RELAY_WINDOWS_WORKER"] + '" %*\r\n').encode("ascii"))
+        _, out, err = console.exec_command(r".\ssh_relay_jobs\job.cmd serve --once", timeout=60)
+        try:
+            manual = ready(None)
+        except AssertionError:
+            if out.channel.exit_status_ready():
+                print(err.read(1024), flush=True)
+            raise
+        start = job("start", "short", "ok")
+        assert start["sid"] == env["RELAY_WINDOWS_JOB_SID"]
+        assert job("wait", "short", "--poll-interval", "0.5")["exit_code"] == 0
+        assert out.channel.recv_exit_status() == 0, err.read()
+    print("Ручной запуск и короткое задание подтверждены.", flush=True)
 
-        start = json.loads(invoke("start"))
-        assert start["started"] and start["method"] == control_start["method"], (control_start, start)
-        via.drop_relay_connections()
-        deadline = time.monotonic() + 25
-        while time.monotonic() < deadline:
-            try:
-                identity = json.loads(cli("status", "--json"))["verified_identity"]
-                if identity["connection_generation"] > generation:
-                    break
-            except AssertionError:
-                pass
-            time.sleep(0.15)
-        else:
-            raise RuntimeError("SSH-сеанс после прерывания не восстановился.")
+    subprocess.run(["schtasks.exe", "/Run", "/TN", env["RELAY_WINDOWS_TASK"]], check=True, timeout=10)
+    ready(manual)
+    assert job("status", "short")["instance"] == start["instance"]
+    cli("job", "start", "--windows", "--job", "short", "ok", code=1)
+    job("start", "long", "slow")
+    cli("job", "wait", "--windows", "--job", "long", "--timeout", "1", code=124)
+    assert job("status", "long")["state"] == "running"
+    assert job("wait", "long", "--poll-interval", "0.5")["exit_code"] == 0
+    assert cli("job", "tail", "--windows", "--job", "long", "--lines", "1").strip() == "done"
 
-        print(json.dumps({"windows_job_probe": start, "without_disconnect": control,
-                          "after_reconnect": observe()}, ensure_ascii=False), flush=True)
-    finally:
-        invoke("cleanup")
+    def running(name):
+        for _ in range(10):
+            info = job("status", name)
+            if info["state"] == "running":
+                return info
+            time.sleep(0.25)
+        raise AssertionError(info)
 
-
-def verify_scheduled_worker(cli, via, generation, env, restart):
-    spool = os.environ["RELAY_WINDOWS_JOB_SPOOL"]
-    sid = os.environ["RELAY_WINDOWS_JOB_SID"]
-
-    def ps(command):
-        encoded = base64.b64encode(command.encode("utf-16le")).decode("ascii")
-        return cli("exec", f"powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}")
-
-    def path(name):
-        return "'" + str(Path(spool, name)).replace("'", "''") + "'"
-
-    def read_receipt(name):
-        receipt = path(name + ".json")
-        result = ps(f"if (Test-Path -LiteralPath {receipt}) {{ Get-Content -LiteralPath {receipt} -Raw }}")
-        return json.loads(result) if result.strip() else None
-
-    def wait_receipt(name, condition, seconds=25):
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            receipt = read_receipt(name)
-            if receipt and condition(receipt):
-                assert receipt["sid"] == sid, receipt
-                return receipt
-            time.sleep(0.2)
-        raise AssertionError(f"Исполнитель Планировщика не подтвердил состояние задания {name}.")
-
-    def submit(name):
-        ps(f"New-Item -ItemType File -Path {path(name + '.request')} -ErrorAction Stop | Out-Null")
-
-    wait_receipt("ready", lambda entry: True, seconds=45)
-    submit("ok")
-    short = wait_receipt("ok", lambda entry: entry["state"] == "completed")
-    assert short["exit_code"] == 0, short
-
-    submit("fail")
-    wait_receipt("fail", lambda entry: entry["state"] == "running")
+    job("start", "lost", "fail")
+    running("lost")
     via.drop_relay_connections()
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
-        status = subprocess.run(
-            [*CLI, "status", "--json"], env=env, capture_output=True,
-            text=True, encoding="utf-8", timeout=8,
-        )
+        status = subprocess.run([*CLI, "status", "--json"], env=env, capture_output=True,
+                                text=True, encoding="utf-8", timeout=8)
         if status.returncode == 0:
             current = json.loads(status.stdout)["verified_identity"]["connection_generation"]
             if current > generation:
@@ -138,23 +118,19 @@ def verify_scheduled_worker(cli, via, generation, env, restart):
         time.sleep(0.15)
     else:
         raise AssertionError("Relay не восстановил SSH после обрыва.")
-
-    interrupted = wait_receipt("fail", lambda entry: entry["state"] == "completed")
-    assert interrupted["exit_code"] == 7, interrupted
-    # Повторный запуск локального daemon не выдаёт нового разрешения на старт.
-    submit("cancel")
-    running = wait_receipt("cancel", lambda entry: entry["state"] == "running")
-    instance = running["instance"]
-    assert len(instance) == 32 and all(ch in "0123456789abcdef" for ch in instance)
-    submit("stop-invalid")
+    assert job("wait", "lost", "--poll-interval", "0.5", code=7)["exit_code"] == 7
+    job("start", "cancel", "longer")
+    instance = running("cancel")["instance"]
+    cli("job", "stop", "--windows", "--job", "cancel", "--confirm-stop", "0" * 32, code=1)
     restart()
-    restored = wait_receipt("cancel", lambda entry: True)
-    assert restored["state"] == "running" and restored["instance"] == instance
-    submit("stop-" + instance)
-    stopped = wait_receipt("cancel", lambda entry: entry["state"] == "stopped")
-    assert stopped["instance"] == instance and stopped["other_alive"] is True
-    print(json.dumps({"scheduled_worker": {"exit_codes": [0, 7], "same_user": True,
-                                           "ssh_generation_changed": True, "daemon_restart": True, "targeted_stop": True}}, ensure_ascii=False), flush=True)
+    assert running("cancel")["instance"] == instance
+    job("start", "next", "ok")
+    assert job("stop", "cancel", "--confirm-stop", instance)["cancel_requested"]
+    assert job("wait", "cancel", code=1)["state"] == "stopped"
+    assert job("wait", "next")["exit_code"] == 0
+    print(json.dumps({"scheduled_worker": {"exit_codes": [0, 7], "same_user": True, "timeout": True,
+                                           "ssh_generation_changed": True, "daemon_restart": True,
+                                           "targeted_stop": True}}), flush=True)
 
 
 def verify_route(root, port):
@@ -254,8 +230,7 @@ def verify_route(root, port):
                 assert new["remote_host_key_sha256"] == fingerprint(target_key)
                 assert new["remote_user"] == status["verified_identity"]["remote_user"]
 
-            verify_scheduled_worker(cli, via, generation, env, restart)
-            probe_windows_job(cli, via, json.loads(cli("status", "--json"))["verified_identity"]["connection_generation"])
+            verify_windows_jobs(cli, via, generation, env, restart, direct_hosts, port)
         cli("stop")
         relay.wait(timeout=10)
         assert not session_file.exists()

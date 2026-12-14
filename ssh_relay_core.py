@@ -1567,9 +1567,16 @@ def daemon(args: argparse.Namespace) -> int:
                     except (ValueError, UnicodeEncodeError):
                         reply({"ok": False, "protocol_error": "Содержимое загружаемого файла повреждено."})
                         return
-                    result = run_remote_operation(
-                        "загрузки файла",
-                        lambda active_client: upload_file_content(
+                    expected_connection = request.get("expected_upload_connection")
+
+                    def upload_on_connection(active_client: Any) -> dict[str, Any]:
+                        with client_lock:
+                            if active_client is not client:
+                                raise RelayError("SSH-соединение изменилось до начала записи.")
+                            connection = f"{daemon_instance_id}:{connection_generation}"
+                        if expected_connection is not None and connection != expected_connection:
+                            raise RelayError("SSH-соединение изменилось во время отправки. Проверьте частичный файл.")
+                        result = upload_file_content(
                             active_client,
                             local_path,
                             content,
@@ -1578,8 +1585,10 @@ def daemon(args: argparse.Namespace) -> int:
                             create_dirs=create_dirs,
                             max_size=args.upload_max_size,
                             timeout_seconds=args.upload_timeout,
-                        ),
-                    )
+                        )
+                        return {**result, "upload_connection": connection}
+
+                    result = run_remote_operation("загрузки файла", upload_on_connection)
                     reply(result)
                     return
 

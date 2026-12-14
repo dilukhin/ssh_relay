@@ -120,18 +120,23 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось разрешить доступ к каталогу стенда' }
         & icacls $spool /grant "*${sid}:(OI)(CI)(M)" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось разрешить запись в испытательную очередь' }
-        $worker = Join-Path $jobRoot 'worker.ps1'
-        Get-Content -LiteralPath (Join-Path $PSScriptRoot 'windows_job_worker.ps1') -Raw |
-            Set-Content -LiteralPath $worker -Encoding utf8BOM
-        $powershell = Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
-        $arguments = '-NoProfile -NonInteractive -File "' + $worker + '" -Spool "' + $spool + '"'
-        $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments
+        $worker = Join-Path $jobRoot 'ssh_relay_windows_worker.py'
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../../ssh_relay_windows_worker.py') -Destination $worker
+        $python = (Get-Command python.exe).Source
+        @{
+            ok = @($python, '-I', '-c', 'print(42)')
+            slow = @($python, '-I', '-c', 'import time; time.sleep(10); print("x"*300000); print("done")')
+            fail = @($python, '-I', '-c', 'import time; time.sleep(10); raise SystemExit(7)')
+            longer = @($python, '-I', '-c', 'import time; time.sleep(90)')
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $jobRoot 'jobs.json') -Encoding utf8
+        $action = New-ScheduledTaskAction -Execute $python -Argument ('-I "' + $worker + '" serve')
         $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 4) `
             -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
-        $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(12)
-        Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -Trigger $trigger `
+        Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings `
             -User "$env:COMPUTERNAME\$account" -Password $password -RunLevel Limited | Out-Null
         $installedTask = $true
+        $env:RELAY_WINDOWS_WORKER = $worker
+        $env:RELAY_WINDOWS_TASK = $taskName
         $env:RELAY_WINDOWS_JOB_SPOOL = $spool
         $env:RELAY_WINDOWS_JOB_SID = $sid
     }

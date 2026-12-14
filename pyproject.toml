@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ssh-relay"
-version = "0.16.0"
+version = "0.18.0"
 description = "Cross-platform local SSH relay for controlled non-interactive remote operations"
 requires-python = ">=3.10"
 readme = "README.md"
@@ -29,6 +29,8 @@ py-modules = [
   "ssh_relay_replay_cli",
   "ssh_relay_replay_platform",
   "ssh_relay_jobs",
+  "ssh_relay_windows_jobs",
+  "ssh_relay_windows_worker",
   "ssh_relay_sudo_jobs",
   "ssh_relay_sudo_job_remote",
   "ssh_relay_verified_identity",
