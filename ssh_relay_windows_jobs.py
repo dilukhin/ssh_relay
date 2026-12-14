@@ -10,7 +10,7 @@ import sys
 import time
 
 import ssh_relay_verified_identity as identity
-from ssh_relay_windows_worker import NAME, VERSION, digest
+from ssh_relay_windows_worker import ACTIVE, NAME, VERSION, digest
 
 ERRORS = {
     "owner": "Не совпадают владелец, адрес, пользователь или ключ SSH.",
@@ -42,14 +42,21 @@ def exchange(request, session, expected, message, timeout):
 
 
 def validate_reply(reply, message):
-    if (reply["name"] != message["name"] or reply["target"] != message["target"]
+    fields = {"version", "name", "target", "sid", "recipe", "command_sha256", "instance", "state", "exit_code"}
+    if message["op"] == "tail":
+        fields.add("tail")
+    if message["op"] == "stop":
+        fields.add("cancel_requested")
+    if (set(reply) != fields or reply["name"] != message["name"] or reply["target"] != message["target"]
             or not re.fullmatch("[0-9a-f]{32}", reply["instance"])
             or not re.fullmatch("[0-9a-f]{64}", reply["command_sha256"])
             or not NAME.fullmatch(reply["recipe"])
             or not re.fullmatch(r"S-1-5-21-(?:\d+-){3}\d+", reply["sid"])
-            or reply["state"] not in ("queued", "running", "not_started", "completed", "unknown", "stopped")
+            or reply["state"] not in (*ACTIVE, "not_started", "completed", "unknown", "stopped")
             or (reply["state"] in ("completed", "stopped") and type(reply["exit_code"]) is not int)
-            or (message["op"] == "start" and any(reply[k] != message[k] for k in ("recipe", "command_sha256")))
+            or (reply["state"] not in ("completed", "stopped") and reply["exit_code"] is not None)
+            or (message["op"] == "start" and (reply["state"] != "queued" or
+                                              any(reply[k] != message[k] for k in ("recipe", "command_sha256"))))
             or (message["op"] == "stop" and (reply["instance"] != message["instance"]
                                              or reply.get("cancel_requested") is not True))):
         raise ValueError("Исполнитель не подтвердил идентичность или состояние задания.")
@@ -60,6 +67,7 @@ def run(args, session, timeout, request, relay_error):
     pending = False
     deadline = None
     target = None
+    instance = None
     try:
         if not NAME.fullmatch(args.job):
             raise ValueError("Имя Windows должно начинаться с латинской буквы, цифры или подчёркивания.")
@@ -89,7 +97,9 @@ def run(args, session, timeout, request, relay_error):
                 status = request(session, "status", response_timeout=min(5, budget()))
                 observed = status.get("verified_identity")
                 if not identity.validate_expected(observed):
-                    raise relay_error("Нет проверенного соединения или SHA сборки daemon.")
+                    if status.get("ssh_status") == "reconnecting":
+                        raise relay_error("Восстанавливается SSH-соединение.")
+                    raise ValueError("Нет проверенного соединения или SHA сборки daemon.")
                 target = target or target_id(observed)
                 if target != target_id(observed):
                     raise ValueError("Во время ожидания изменилась SSH-цель.")
@@ -105,11 +115,14 @@ def run(args, session, timeout, request, relay_error):
                     msg.update(epoch=probe["epoch"], command_sha256=probe["command_sha256"])
                 pending = action in ("start", "stop")
                 reply = exchange(request, session, observed, msg, budget())
-                if reply.get("error") in ERRORS:
+                if set(reply) == {"version", "error"} and reply["error"] in ERRORS:
                     pending = False
                     raise ValueError(ERRORS[reply["error"]])
                 validate_reply(reply, msg)
                 pending = False
+                instance = instance or reply["instance"]
+                if instance != reply["instance"]:
+                    raise ValueError("Во время ожидания изменился экземпляр задания.")
                 state = reply["state"]
                 if action == "tail":
                     data = base64.b64decode(reply["tail"], validate=True)
@@ -117,8 +130,10 @@ def run(args, session, timeout, request, relay_error):
                         raise ValueError("Ответ превышает лимит журнала.")
                     sys.stdout.write(data.decode("utf-8", "replace"))
                     return 0
-                if deadline is None or state not in ("queued", "running"):
+                if deadline is None or state not in ACTIVE:
                     print(json.dumps(reply, ensure_ascii=True))
+                    if action == "stop":
+                        return 0
                     if action == "wait" and state == "completed":
                         code = reply["exit_code"]
                         return code if 0 <= code <= 255 else 1

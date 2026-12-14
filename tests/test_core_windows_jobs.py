@@ -126,3 +126,44 @@ class WindowsJobTests(unittest.TestCase):
                 path.write_text(json.dumps(value))
                 with self.assertRaises(ValueError):
                     worker.catalog(path)
+
+    def test_worker_offline_and_failed_launch(self):
+        self.db.execute("UPDATE worker SET beat=0")
+        self.db.commit()
+        self.assertIn("not_started", self.cli("start", "safe", code=1))
+        self.assertIsNone(self.row())
+        worker.initialize(self.db, SID, uuid.uuid4().hex, {"safe": self.argv})
+        self.cli("start", "safe")
+        with patch.object(worker.subprocess, "Popen", side_effect=OSError):
+            worker.execute(self.db, self.row(), self.argv)
+        self.assertEqual(json.loads(self.cli("wait", code=1))["state"], "not_started")
+
+    def test_untrusted_reply_cannot_print_arbitrary_fields(self):
+        original = worker.request
+
+        def tamper(db, sid, msg):
+            result = original(db, sid, msg)
+            if msg["op"] == "start":
+                result["unexpected"] = "private-marker"
+            return result
+
+        with patch.object(worker, "request", tamper):
+            error = self.cli("start", "safe", code=1)
+        self.assertIn("unknown", error)
+        self.assertNotIn("private-marker", error)
+        self.assertEqual(self.ops, ["probe", "start"])
+
+    def test_wait_rejects_replaced_instance(self):
+        self.cli("start", "safe")
+        with patch.object(client.time, "sleep", side_effect=lambda _: self.db.execute(
+                "UPDATE jobs SET instance=?", (uuid.uuid4().hex,)) and self.db.commit()):
+            self.assertIn("экземпляр", self.cli("wait", "--timeout", "2", code=1))
+
+    def test_stop_running_is_a_request_until_confirmed(self):
+        self.cli("start", "safe")
+        self.db.execute("UPDATE jobs SET state='running'")
+        self.db.commit()
+        self.cli("stop", "--confirm-stop", self.row()["instance"])
+        self.assertEqual(self.row()["cancel"], 1)
+        self.assertEqual(self.row()["state"], "running")
+        self.assertEqual(self.ops, ["probe", "start", "stop"])

@@ -21,7 +21,7 @@ VERSION = 1
 LIMIT = 256 * 1024
 ROOT = Path(__file__).resolve().parent
 NAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}")
-ACTIVE = ("queued", "running")
+ACTIVE = ("queued", "starting", "running")
 
 
 def digest(value):
@@ -62,11 +62,12 @@ def initialize(db, sid, epoch, recipes):
         db.execute("""CREATE TABLE IF NOT EXISTS jobs (
             name TEXT PRIMARY KEY, target, sid, instance, recipe, command_sha256, epoch,
             state, exit_code, cancel DEFAULT 0, log BLOB DEFAULT X'')""")
+        db.execute("CREATE INDEX IF NOT EXISTS by_state ON jobs(state)")
         old = db.execute("SELECT sid FROM worker").fetchone()
         if old and old[0] != sid:
             raise ValueError("Изменился владелец очереди.")
         # После сбоя исход старых заданий неизвестен. Не подбираем процесс по PID.
-        db.execute("UPDATE jobs SET state='unknown' WHERE state IN ('queued','running')")
+        db.execute("UPDATE jobs SET state='unknown' WHERE state IN ('queued','starting','running')")
         db.execute("INSERT OR REPLACE INTO worker VALUES (1,?,?,?,?)",
                    (sid, epoch, time.time(), json.dumps({k: digest(v) for k, v in recipes.items()})))
 
@@ -112,7 +113,11 @@ def request(db, sid, msg):
         if op == "stop":
             if result["state"] not in ACTIVE or msg["instance"] != row["instance"]:
                 return {"error": "mismatch"}
-            db.execute("UPDATE jobs SET cancel=1 WHERE name=?", (name,))
+            if row["state"] == "queued":
+                db.execute("UPDATE jobs SET state='not_started',cancel=1 WHERE name=?", (name,))
+                result["state"] = "not_started"
+            else:
+                db.execute("UPDATE jobs SET cancel=1 WHERE name=?", (name,))
             result["cancel_requested"] = True
         elif op == "tail":
             size, lines = msg["size"], msg["lines"]
@@ -128,7 +133,7 @@ def request(db, sid, msg):
 def execute(db, row, argv):
     name = row["name"]
     with db:
-        changed = db.execute("""UPDATE jobs SET state='running'
+        changed = db.execute("""UPDATE jobs SET state='starting'
             WHERE name=? AND state='queued' AND cancel=0 AND command_sha256=?""",
                              (name, digest(argv))).rowcount
         if not changed:
@@ -142,6 +147,8 @@ def execute(db, row, argv):
             db.execute("UPDATE jobs SET state='not_started' WHERE name=?", (name,))
         return
 
+    with db:
+        db.execute("UPDATE jobs SET state='running' WHERE name=?", (name,))
     log = bytearray()
     lock = threading.Lock()
 
@@ -155,12 +162,18 @@ def execute(db, row, argv):
     reader = threading.Thread(target=drain, daemon=True)
     reader.start()
     stopped = False
+    last_beat = 0
+    saved = b""
     while proc.poll() is None:
         with lock:
             snapshot = bytes(log)
         with db:
-            db.execute("UPDATE worker SET beat=?", (time.time(),))
-            db.execute("UPDATE jobs SET log=? WHERE name=?", (snapshot, name))
+            if time.monotonic() - last_beat >= 2:
+                db.execute("UPDATE worker SET beat=?", (time.time(),))
+                last_beat = time.monotonic()
+            if snapshot != saved:
+                db.execute("UPDATE jobs SET log=? WHERE name=?", (snapshot, name))
+                saved = snapshot
             cancel = db.execute("SELECT cancel FROM jobs WHERE name=?", (name,)).fetchone()[0]
         if cancel and not stopped and proc.poll() is None:
             # Используем только дескриптор, полученный при собственном запуске.
@@ -182,10 +195,15 @@ def serve(db, sid, once):
         guard.seek(0)
         msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
         initialize(db, sid, epoch, recipes)
+        if sys.stdout and sys.stdout.isatty():
+            print("Исполнитель Windows готов принимать задания.", flush=True)
+        last_beat = time.monotonic()
         try:
             while True:
                 with db:
-                    db.execute("UPDATE worker SET beat=?", (time.time(),))
+                    if time.monotonic() - last_beat >= 2:
+                        db.execute("UPDATE worker SET beat=?", (time.time(),))
+                        last_beat = time.monotonic()
                     row = db.execute("""SELECT * FROM jobs WHERE state='queued' AND epoch=?
                                         ORDER BY rowid LIMIT 1""", (epoch,)).fetchone()
                 if row:
@@ -220,5 +238,7 @@ def main(args):
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
+    except KeyboardInterrupt:
+        sys.exit("Исполнитель остановлен. Проверьте незавершённые задания.")
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError):
         sys.exit("Проверьте права обычного пользователя Windows, каталог spool, jobs.json и запуск исполнителя.")

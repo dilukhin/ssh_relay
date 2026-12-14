@@ -18,7 +18,6 @@ from typing import Any
 import ssh_relay_replay_cli as relay_replay_cli
 import ssh_relay_core as _core
 import ssh_relay_jobs as relay_jobs
-import ssh_relay_windows_jobs as windows_jobs
 import ssh_relay_verified_identity as verified_identity
 import ssh_relay_sudo_jobs as sudo_jobs
 import ssh_relay_session as relay_session
@@ -173,6 +172,8 @@ def print_job_status(result: dict[str, Any]) -> None:
 
 
 def windows_job_cmd(args: argparse.Namespace) -> int:
+    import ssh_relay_windows_jobs as windows_jobs
+
     try:
         session, _, timeout = _job_context(args)
     except RelayError as exc:
@@ -332,7 +333,10 @@ def job_stop_cmd(args: argparse.Namespace) -> int:
         assert job_name is not None
         result = _run_job_control(
             session,
-            relay_jobs.build_job_stop_command(job_name, force=bool(args.force), grace_seconds=relay_jobs.DEFAULT_STOP_GRACE if args.grace is None else float(args.grace)),
+            relay_jobs.build_job_stop_command(
+                job_name, force=bool(args.force),
+                grace_seconds=relay_jobs.DEFAULT_STOP_GRACE if args.grace is None else float(args.grace),
+            ),
             response_timeout=response_timeout,
         )
     except (RelayError, ValueError) as exc:  # noqa: F405
