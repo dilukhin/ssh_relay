@@ -3,6 +3,7 @@ from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import math
+import sys
 from pathlib import Path, PureWindowsPath
 import re
 import sqlite3
@@ -199,6 +200,14 @@ class GuiContractTests(unittest.TestCase):
 class ConsoleTests(unittest.TestCase):
     def setUp(self):
         self.base = Console(2, "f"*64, 123, 2, 0, 0, 1, False)
+
+    @unittest.skipUnless(sys.platform == "win32" and sys.maxsize > 2**32, "Нужна 64-разрядная Windows")
+    def test_native_session_and_token_match(self):
+        from ci.windows_gui_console import snapshot, process_session
+        facts = snapshot()
+        self.assertEqual(facts.session, process_session())
+        self.assertEqual(len(facts.sid_hash), 64)
+        self.assertTrue(facts.authentication)
 
     def test_denial_before_any_window(self):
         for changes in (dict(session=0), dict(console=3), dict(console=0xffffffff),

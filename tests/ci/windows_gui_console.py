@@ -55,6 +55,16 @@ def query(session, kind, structure):
         wts.WTSFreeMemory(pointer)
 
 
+def process_session():
+    if os.name != "nt":
+        raise ValueError
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    session = c.c_uint32()
+    if not kernel.ProcessIdToSessionId(os.getpid(), c.byref(session)):
+        raise c.WinError(c.get_last_error())
+    return session.value
+
+
 def snapshot():
     if os.name != "nt" or sys.getwindowsversion().major < 10 or c.sizeof(c.c_void_p) != 8:
         raise ValueError
@@ -86,6 +96,8 @@ def snapshot():
     finally:
         kernel.CloseHandle(handle)
 
+    if session != process_session():
+        raise ValueError("Сеансы процесса и маркера доступа различаются.")
     console = kernel.WTSGetActiveConsoleSessionId()
     protocol = state = flags = -1
     if session and session == console:
@@ -127,7 +139,9 @@ def main():
     parser.add_argument("--demo", action="store_true", help="Предложить локальную проверку контрольного окна.")
     args = parser.parse_args()
     try:
-        if args.demo:
+        if process_session() == 0:
+            result = "session_zero"
+        elif args.demo:
             result = demo(snapshot, prompt) if sys.stdin.isatty() else "no_local_console"
         else:
             result = snapshot().refusal() or "eligible"
