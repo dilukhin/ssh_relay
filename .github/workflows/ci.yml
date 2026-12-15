@@ -171,6 +171,19 @@ jobs:
           tests/test_jobs.py
           tests/test_transfers.py
 
+      - name: Получить проверяемый прототип владельца разрешения
+        uses: actions/checkout@v4
+        with:
+          repository: dilukhin/opencode_permissions
+          ref: 00c4314e745b448b480e3038fd45e5364e4d00d4
+          path: _deps/opencode_permissions
+          persist-credentials: false
+
+      - name: Проверить отдельный профиль sudo-inspect без root и сети
+        env:
+          PYTHONPATH: _deps/opencode_permissions/tests/opencode_2_0_23
+        run: python tests/ci/inspect_owner_contract.py
+
       - name: Выполнить полный набор тестов с branch coverage
         run: python -m coverage run -m unittest discover -s tests -v
 
