@@ -77,10 +77,18 @@ def snapshot():
 
     def token(kind, minimum):
         size = c.c_uint32()
-        buf = c.create_string_buffer(1024)
+        # TokenElevation требует точного размера TOKEN_ELEVATION (один DWORD).
+        # Для SID и статистики сначала спрашиваем Windows о необходимом объёме.
+        if kind in (12, 20):
+            size.value = 4
+        else:
+            security.GetTokenInformation(handle, kind, None, 0, c.byref(size))
+            if c.get_last_error() != 122 or not minimum <= size.value <= 65536:
+                raise ValueError("Размер данных маркера не подтверждён.")
+        buf = c.create_string_buffer(size.value)
         if not security.GetTokenInformation(handle, kind, buf, len(buf), c.byref(size)):
             raise c.WinError(c.get_last_error())
-        if size.value < minimum:
+        if not minimum <= size.value <= len(buf):
             raise ValueError
         return buf
 
