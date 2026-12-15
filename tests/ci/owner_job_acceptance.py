@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,7 @@ from agent_safe.core.journal import Journal
 import ssh_relay
 
 RELAY = f"{sys.executable} {ROOT / 'ssh_relay.py'}"
-INSTALL = "DEBIAN_FRONTEND=noninteractive apt-get -y install hello"
+INSTALL = "DEBIAN_FRONTEND=noninteractive apt-get -y --reinstall install hello"
 VERIFY = """dpkg-query -W -f='{"installed":true}' hello"""
 
 
@@ -102,9 +103,18 @@ class AdmissionTests(unittest.TestCase):
 
 
 def live_suite():
-    from test_sudo_job_e2e import SudoJobE2E, PASSWORD
+    import test_sudo_job_e2e as fixture
 
-    class Live(SudoJobE2E):
+    # После обычных тестов новый случайный пароль получает только эта фикстура.
+    # На рабочей машине обновлять пароль из испытательного сценария нельзя.
+    if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or os.environ.get("SSH_RELAY_SUDO_JOB_E2E") != "1" or sys.platform != "linux"):
+        raise RuntimeError("Нужна одноразовая Ubuntu в GitHub Actions.")
+    fixture.PASSWORD = secrets.token_urlsafe(32)
+    subprocess.run(["sudo", "-n", "chpasswd"], input=f"relayci:{fixture.PASSWORD}\n",
+                   text=True, timeout=10, check=True)
+
+    class Live(fixture.SudoJobE2E):
         def prepare(self, command):
             self.enterContext(patch.dict(os.environ, XDG_STATE_HOME=str(self.state),
                                          LOCALAPPDATA=str(self.state)))
@@ -122,11 +132,16 @@ def live_suite():
             def drop_response(argv, cwd, timeout):
                 gate.reserve(argv, cwd)
                 # Обычный посторонний UID не может читать файлы владельца стенда.
+                uid = subprocess.check_output(["sudo", "-n", "-u", "nobody", "--", "/usr/bin/id", "-u"])
+                self.assertEqual(int(uid), gate.agent)
+                self.assertNotEqual(int(uid), gate.uid)
                 for path in (self.state / "ssh_relay/sessions/ci-sudo-job.json", journal.journal_path,
                              journal.block_path, gate.database):
                     self.assertTrue(path.is_file())
-                    probe = subprocess.run(["sudo", "-n", "-u", "nobody", "--", "/usr/bin/test", "-r", str(path)])
-                    self.assertEqual(probe.returncode, 1)
+                    for mode in ("-r", "-w"):
+                        probe = subprocess.run(["sudo", "-n", "-u", "nobody", "--",
+                                                "/usr/bin/test", mode, str(path)])
+                        self.assertEqual(probe.returncode, 1)
                 result = run(argv, cwd, timeout)
                 self.assertEqual(result["returncode"], 0)
                 return dict(launched=True, returncode=None, stdout="", stderr="", error_type="TimeoutExpired")
@@ -142,7 +157,8 @@ def live_suite():
             self.assertEqual(final.status.value, "done")
             self.assertFalse(journal.is_blocked())
             self.assertTrue(final.actual_state["installed"])
-            self.assertNotIn(PASSWORD, journal.journal_path.read_text())
+            if fixture.PASSWORD in journal.journal_path.read_text():
+                self.fail("Испытательный пароль попал в журнал.")
             self.assertNotIn(INSTALL, journal.journal_path.read_text())
 
         def test_separate_stop(self):
