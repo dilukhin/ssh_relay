@@ -1,0 +1,141 @@
+"""Приёмка #61. Только текущий процесс Windows и два фиксированных диалога."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes as c
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+import sys
+import time
+import uuid
+
+
+@dataclass(frozen=True)
+class Console:
+    session: int
+    sid_hash: str
+    authentication: int
+    console: int
+    protocol: int
+    state: int
+    flags: int
+    elevated: bool
+
+    def refusal(self):
+        if self.session == 0:
+            return "session_zero"
+        if self.elevated:
+            return "elevated"
+        if self.console in (0, 0xFFFFFFFF) or self.session != self.console or self.protocol != 0:
+            return "not_console"
+        if self.state != 0 or self.flags != 1 or not self.authentication:
+            return "locked_or_inactive"
+        return None
+
+
+class SessionInfo(c.Structure):
+    # Начало WTSINFOEXW для 64-разрядной Windows. Объединение выровнено на 8 байт.
+    _fields_ = [("level", c.c_uint32), ("padding", c.c_uint32), ("session", c.c_uint32),
+                ("state", c.c_int32), ("flags", c.c_int32)]
+
+
+def query(session, kind, structure):
+    wts = c.WinDLL("wtsapi32", use_last_error=True)
+    pointer, size = c.c_void_p(), c.c_uint32()
+    if not wts.WTSQuerySessionInformationW(None, session, kind, c.byref(pointer), c.byref(size)):
+        raise c.WinError(c.get_last_error())
+    try:
+        if not pointer.value or size.value < c.sizeof(structure):
+            raise ValueError
+        return structure.from_buffer_copy(c.string_at(pointer, c.sizeof(structure)))
+    finally:
+        wts.WTSFreeMemory(pointer)
+
+
+def snapshot():
+    if os.name != "nt" or sys.getwindowsversion().major < 10 or c.sizeof(c.c_void_p) != 8:
+        raise ValueError
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    security = c.WinDLL("advapi32", use_last_error=True)
+    kernel.WTSGetActiveConsoleSessionId.restype = c.c_uint32
+    handle = c.c_void_p()
+    if not security.OpenProcessToken(c.c_void_p(-1), 8, c.byref(handle)):
+        raise c.WinError(c.get_last_error())
+
+    def token(kind, minimum):
+        size = c.c_uint32()
+        buf = c.create_string_buffer(1024)
+        if not security.GetTokenInformation(handle, kind, buf, len(buf), c.byref(size)):
+            raise c.WinError(c.get_last_error())
+        if size.value < minimum:
+            raise ValueError
+        return buf
+
+    try:
+        user = token(1, 16)
+        sid = c.c_void_p.from_buffer_copy(user)
+        if not sid.value or not security.IsValidSid(sid):
+            raise ValueError
+        sid_hash = hashlib.sha256(c.string_at(sid, security.GetLengthSid(sid))).hexdigest()
+        auth = c.c_uint64.from_buffer_copy(token(10, 16), 8).value
+        session = c.c_uint32.from_buffer_copy(token(12, 4)).value
+        elevated = bool(c.c_uint32.from_buffer_copy(token(20, 4)).value)
+    finally:
+        kernel.CloseHandle(handle)
+
+    console = kernel.WTSGetActiveConsoleSessionId()
+    protocol = state = flags = -1
+    if session and session == console:
+        protocol = query(session, 16, c.c_uint16).value
+        info = query(session, 25, SessionInfo)
+        if info.level != 1 or info.session != session:
+            raise ValueError
+        state, flags = info.state, info.flags
+    return Console(session, sid_hash, auth, console, protocol, state, flags, elevated)
+
+
+def demo(read, ask, clock=time.monotonic):
+    before = read()
+    refusal = before.refusal()
+    if refusal:
+        return refusal
+    deadline = clock() + 60
+    marker = uuid.uuid4().hex[:8]
+    if not ask(f"Показать одно контрольное окно в текущей консоли? Код {marker}"):
+        return "declined"
+    if read() != before or clock() >= deadline:
+        return "context_changed"
+    if not ask(f"Видите контрольное окно с кодом {marker}?"):
+        return "unknown"
+    if read() != before or clock() >= deadline:
+        return "unknown"
+    return "owner_confirmed"
+
+
+def prompt(message):
+    # Содержимое окон не приходит по SSH. Второй вариант («Нет») выбран по умолчанию.
+    box = c.WinDLL("user32").MessageBoxW
+    box.argtypes = [c.c_void_p, c.c_wchar_p, c.c_wchar_p, c.c_uint]
+    return box(None, message, "ssh_relay — локальная проверка окна", 0x124) == 6
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Проверить собственный сеанс Windows без запуска программ.")
+    parser.add_argument("--demo", action="store_true", help="Предложить локальную проверку контрольного окна.")
+    args = parser.parse_args()
+    try:
+        if args.demo:
+            result = demo(snapshot, prompt) if sys.stdin.isatty() else "no_local_console"
+        else:
+            result = snapshot().refusal() or "eligible"
+    except (OSError, ValueError, AttributeError):
+        result = "unverified"
+    print(json.dumps({"check": result, "application_started": False}))
+    return 0 if result in ("eligible", "owner_confirmed") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

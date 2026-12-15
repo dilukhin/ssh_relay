@@ -1,5 +1,14 @@
 """Модель решений #61. Нет удалённых вызовов, создания задач и процессов."""
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+import hashlib
+import json
+import math
+from pathlib import Path, PureWindowsPath
+import re
+import sqlite3
+import tempfile
+
+from ci.windows_gui_console import Console, demo
 import unittest
 
 from ssh_relay_verified_identity import matches, validate_expected
@@ -21,24 +30,57 @@ class Intent:
 class Model:
     """Разрешение здесь задаёт стенд. Настоящее согласие должен хранить владелец."""
 
-    def __init__(self, identity, approved, deadline):
+    def __init__(self, identity, approved, deadline, database=None):
         self.identity = dict(identity)
         self.approved = approved
         self.deadline = deadline
+        self.database = database
         self.consumed = False
         self.state = "not_started"
         self.window = "unknown"
         self.object_id = None
 
-    def start(self, identity, observed, now, *, unlocked=True, count=1, interrupted=False):
+    def _same_target(self, identity):
+        return validate_expected(identity) and all(
+            self.identity[k] == identity[k] for k in (
+                "remote_host", "remote_port", "remote_user", "host_key_algorithm", "remote_host_key_sha256",
+            )
+        )
+
+    def start(self, identity, observed, now, *, unlocked=True, count=1, interrupted=False, protocol=0):
+        if any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in (now, self.deadline)):
+            return False
         if self.consumed or self.approved is None or now >= self.deadline:
             return False
         if not validate_expected(identity) or not matches(self.identity, identity):
             return False
-        if not unlocked or count != 1 or observed != self.approved:
+        if (unlocked is not True or type(count) is not int or count != 1 or observed != self.approved
+                or type(protocol) is not int or protocol != 0):
             return False
-        if observed.session <= 0 or observed.level != "ordinary":
+        if (type(observed.session) is not int or not 0 < observed.session < 0xFFFFFFFF
+                or observed.level != "ordinary" or not observed.logon
+                or not re.fullmatch(r"S-1-5-21-(?:\d+-){3}\d+", observed.sid)
+                or not re.fullmatch("[0-9a-f]{64}", observed.digest)
+                or not re.fullmatch("[a-zA-Z0-9-]{1,64}", observed.operation)
+                or type(observed.argv) is not tuple
+                or any(type(arg) is not str or "\0" in arg for arg in observed.argv)):
             return False
+        for name in (observed.path, observed.cwd):
+            path = PureWindowsPath(name)
+            if (not path.is_absolute() or not re.fullmatch("[A-Za-z]:", path.drive)
+                    or ".." in path.parts or ":" in name[2:] or "\0" in name):
+                return False
+        if PureWindowsPath(observed.path).suffix.lower() != ".exe":
+            return False
+        if self.database is not None:
+            data = json.dumps([self.identity, asdict(observed), self.deadline], sort_keys=True).encode()
+            try:
+                with self.database:
+                    self.database.execute("CREATE TABLE IF NOT EXISTS spent (id TEXT PRIMARY KEY, digest TEXT)")
+                    self.database.execute("INSERT INTO spent VALUES (?,?)",
+                                          (observed.operation, hashlib.sha256(data).hexdigest()))
+            except sqlite3.Error:
+                return False
         self.consumed = True
         self.state = "unknown"
         if not interrupted:
@@ -46,15 +88,17 @@ class Model:
             self.state = "accepted"
         return True
 
-    def observe(self, target, *, process_verified, owner_confirms=False):
-        if not self.consumed or target != self.approved:
+    def observe(self, identity, target, *, process_verified, owner_confirms=False):
+        if not self.consumed or target != self.approved or not self._same_target(identity):
             return
-        if process_verified:
+        if process_verified is True:
             self.state = "observed"
-        if owner_confirms:
+        if owner_confirms is True:
             self.window = "confirmed"
 
-    def cleanup(self, object_id, definition):
+    def cleanup(self, identity, object_id, definition):
+        if not self._same_target(identity):
+            return False
         if not self.object_id or object_id != self.object_id or definition != self.approved:
             return False
         self.object_id = None
@@ -99,19 +143,78 @@ class GuiContractTests(unittest.TestCase):
         self.assertTrue(self.model.start(self.pin, self.target, 1, interrupted=True))
         self.assertEqual("unknown", self.model.state)
         self.assertFalse(self.model.start(self.pin, self.target, 2))
-        self.assertFalse(self.model.cleanup(None, self.target))
+        self.assertFalse(self.model.cleanup(self.pin, None, self.target))
 
     def test_observed_is_not_visible_and_cleanup_is_scoped(self):
         self.assertTrue(self.model.start(self.pin, self.target, 1))
-        self.model.observe(self.target, process_verified=True)
+        self.model.observe(self.pin, self.target, process_verified=True)
         self.assertEqual("observed", self.model.state)
         self.assertEqual("unknown", self.model.window)
         changed = replace(self.target, session=3)
-        self.model.observe(changed, process_verified=True, owner_confirms=True)
+        self.model.observe(self.pin, changed, process_verified=True, owner_confirms=True)
         self.assertEqual("unknown", self.model.window)
-        self.model.observe(self.target, process_verified=True, owner_confirms=True)
+        self.model.observe(self.pin, self.target, process_verified=True, owner_confirms=True)
         self.assertEqual("confirmed", self.model.window)
-        self.assertFalse(self.model.cleanup("foreign", self.target))
-        self.assertFalse(self.model.cleanup(self.target.operation, changed))
-        self.assertTrue(self.model.cleanup(self.target.operation, self.target))
+        self.assertFalse(self.model.cleanup(self.pin, "foreign", self.target))
+        self.assertFalse(self.model.cleanup(self.pin, self.target.operation, changed))
+        self.assertTrue(self.model.cleanup(self.pin, self.target.operation, self.target))
         self.assertFalse(self.model.start(self.pin, self.target, 2))
+
+    def test_refuse_unsafe_or_ambiguous_intent_even_if_prepared(self):
+        for changes in (dict(path=r"\\host\share\x.exe"), dict(path=r"C:\test\..\x.exe"),
+                        dict(cwd="relative"), dict(path=r"C:\work\demo.cmd"), dict(argv=("x\0",)),
+                        dict(session=True), dict(sid="donpedro"), dict(digest="short")):
+            value = replace(self.target, **changes)
+            self.assertFalse(Model(self.pin, value, 60).start(self.pin, value, 1))
+        for kw in (dict(count=True), dict(unlocked=1), dict(protocol=2)):
+            self.assertFalse(self.model.start(self.pin, self.target, 10, **kw))
+        self.assertFalse(self.model.start(self.pin, self.target, float("nan")))
+
+    def test_disconnected_owner_cannot_reuse_consumed_operation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "operations.db"
+            for attempt in (0, 1):
+                db = sqlite3.connect(path)
+                try:
+                    model = Model(self.pin, self.target, 60, db)
+                    self.assertEqual(model.start(self.pin, self.target, 5, interrupted=True), attempt == 0)
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM spent").fetchone()[0], 1)
+                finally:
+                    db.close()
+            self.assertNotIn(self.target.path.encode(), path.read_bytes())
+            self.assertFalse(Model(self.pin, self.target, 60, db).start(self.pin, self.target, 6))
+
+    def test_readback_and_cleanup_require_same_host_after_reconnect(self):
+        self.assertTrue(self.model.start(self.pin, self.target, 2))
+        changed = dict(self.pin, remote_host_key_sha256="SHA256:"+"C"*43)
+        self.model.observe(changed, self.target, process_verified=True, owner_confirms=True)
+        self.assertEqual((self.model.state, self.model.window), ("accepted", "unknown"))
+        self.assertFalse(self.model.cleanup(changed, self.target.operation, self.target))
+        restored = dict(self.pin, connection_generation=4)
+        self.model.observe(restored, self.target, process_verified=True)
+        self.assertEqual(self.model.state, "observed")
+        self.assertTrue(self.model.cleanup(restored, self.target.operation, self.target))
+
+
+class ConsoleTests(unittest.TestCase):
+    def setUp(self):
+        self.base = Console(2, "f"*64, 123, 2, 0, 0, 1, False)
+
+    def test_denial_before_any_window(self):
+        for changes in (dict(session=0), dict(console=3), dict(console=0xffffffff),
+                        dict(protocol=2), dict(flags=0), dict(flags=-1), dict(elevated=True),
+                        dict(authentication=0), dict(state=4)):
+            current = replace(self.base, **changes)
+            self.assertEqual(demo(lambda: current, self.fail), current.refusal())
+            self.assertTrue(current.refusal())
+
+    def test_expiry_relogin_sid_and_visibility_are_separate(self):
+        for changes in (dict(authentication=234), dict(sid_hash="a"*64), dict(flags=0)):
+            snapshots = iter([self.base, replace(self.base, **changes)])
+            self.assertEqual(demo(lambda: next(snapshots), lambda _: True), "context_changed")
+        times = iter([1, 61])
+        self.assertEqual(demo(lambda: self.base, lambda _: True, lambda: next(times)), "context_changed")
+        for answers, result in (([False], "declined"), ([True, False], "unknown"),
+                                ([True, True], "owner_confirmed")):
+            replies = iter(answers)
+            self.assertEqual(demo(lambda: self.base, lambda _: next(replies)), result)
