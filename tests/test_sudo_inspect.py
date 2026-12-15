@@ -151,3 +151,43 @@ class InspectIntentTests(unittest.TestCase):
                 with self.subTest(argv=argv), patch("sys.stderr"), self.assertRaises(SystemExit) as exc:
                     ssh_relay.build_parser().parse_args(argv)
                 self.assertEqual(2, exc.exception.code)
+
+
+class SummaryTests(unittest.TestCase):
+    def result(self, name, data, **changes):
+        args = dict(stdout=data, stderr=b"", exit_code=0, elapsed_ms=8, complete=True, accounted=True)
+        return inspect.summarize(name, **{**args, **changes})
+
+    def test_never_echo_source_or_infer_policy(self):
+        for name, data, expected in (
+            ("nft_summary", b'{"nftables":[{"table":{"name":"private"}},{"rule":{"comment":"private"}}]}',
+             {"table": 1, "chain": 0, "rule": 1}),
+            ("iptables_v4_summary", b"*filter\n:INPUT ACCEPT [0:0]\n-A INPUT private\nCOMMIT\n",
+             {"tables": 1, "rules": 1}),
+            ("iptables_v6_summary", b"*filter\n# private\nCOMMIT\n", {"tables": 1, "rules": 0}),
+            ("ufw_summary", b"Status: inactive\n", {"active": False}),
+            ("ss_listeners_summary", b"tcp LISTEN 0 1 private private private\nudp UNCONN 0 0 x y\n",
+             {"tcp": 1, "udp": 1}),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self.result(name, data), {
+                    "operation_status": "succeeded", "policy": "UNKNOWN", "summary": expected})
+                self.assertEqual(self.result(name, data, accounted=False),
+                                 {"operation_status": "partial_success", "policy": "UNKNOWN"})
+
+    def test_ambiguity_failure_and_budgets_are_closed(self):
+        unknown = {"operation_status": "unknown", "policy": "UNKNOWN"}
+        for kw in (dict(complete=False), dict(complete=1), dict(exit_code=False), dict(exit_code=1),
+                   dict(elapsed_ms=10_000), dict(elapsed_ms=-1), dict(stderr=b"private"),
+                   dict(accounted=1), dict(stdout=b"Status: active\n" + b"x"*262144)):
+            self.assertEqual(self.result("ufw_summary", b"Status: active\n", **kw), unknown)
+        for name, data in (
+            ("nft_summary", b'{"nftables":[],"nftables":[]}'),
+            ("nft_summary", b'{"nftables":[{"private":{}}]}'),
+            ("nft_summary", b"[" * 2000), ("nft_summary", b"\xff"),
+            ("iptables_v4_summary", b"*filter\n-A INPUT private\n"),
+            ("iptables_v6_summary", b"*one\n*two\nCOMMIT\n"),
+            ("ufw_summary", b"Status: active\nStatus: inactive"),
+            ("ss_listeners_summary", b"unexpected private"), ("sudo_exec", b"private"),
+        ):
+            self.assertEqual(self.result(name, data), unknown)

@@ -120,3 +120,87 @@ def blocked_result() -> dict:
         "command_exit_code": None, "receipt_status": "not_requested",
         "replay_status": "disabled", "error_code": "sudo_inspect_not_implemented",
     }
+
+
+def _unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    return result
+
+
+def _aggregate(probe_id: str, data: str) -> dict:
+    """Выводим только счётчики или признак активности, без строк из источника."""
+    if not data.strip() or "\0" in data:
+        raise ValueError
+    if probe_id == "nft_summary":
+        obj = json.loads(data, object_pairs_hook=_unique)
+        if type(obj) is not dict or set(obj) != {"nftables"} or type(obj["nftables"]) is not list:
+            raise ValueError
+        counts = {"table": 0, "chain": 0, "rule": 0}
+        for item in obj["nftables"]:
+            if type(item) is not dict or len(item) != 1:
+                raise ValueError
+            kind, record = next(iter(item.items()))
+            if type(record) is not dict or not record:
+                raise ValueError
+            if kind in counts:
+                counts[kind] += 1
+            elif kind not in {"metainfo", "set", "map", "element", "counter", "flowtable", "quota"}:
+                raise ValueError
+        return counts
+    lines = data.splitlines()
+    if probe_id in ("iptables_v4_summary", "iptables_v6_summary"):
+        tables = rules = 0
+        opened = False
+        for line in lines:
+            if not line or line.startswith("#"):
+                continue
+            if not opened and re.fullmatch(r"\*[A-Za-z0-9_]+", line):
+                opened = True
+                tables += 1
+            elif opened and line == "COMMIT":
+                opened = False
+            elif opened and line.startswith("-A "):
+                rules += 1
+            elif not (opened and line.startswith(":")):
+                raise ValueError
+        if opened or not tables:
+            raise ValueError
+        return {"tables": tables, "rules": rules}
+    if probe_id == "ufw_summary":
+        statuses = [line for line in lines if line.startswith("Status:")]
+        if statuses not in (["Status: active"], ["Status: inactive"]) or statuses[0] != lines[0]:
+            raise ValueError
+        return {"active": lines[0] == "Status: active"}
+    if probe_id == "ss_listeners_summary":
+        counts = {"tcp": 0, "udp": 0}
+        for line in lines:
+            fields = line.split(None, 6)
+            if (len(fields) < 6 or fields[:2] not in (["tcp", "LISTEN"], ["udp", "UNCONN"])
+                    or not fields[2].isdecimal() or not fields[3].isdecimal()):
+                raise ValueError
+            counts[fields[0]] += 1
+        return counts
+    raise ValueError
+
+
+def summarize(probe_id, *, stdout, stderr, exit_code, elapsed_ms, complete, accounted):
+    """Автономный разбор результата. Не вызывается из daemon и не выдаёт разрешений."""
+    unknown = {"operation_status": "unknown", "policy": "UNKNOWN"}
+    if (type(probe_id) is not str or probe_id not in PROBES or complete is not True
+            or type(stdout) is not bytes or type(stderr) is not bytes
+            or type(exit_code) is not int or exit_code != 0
+            or type(elapsed_ms) is not int or type(accounted) is not bool):
+        return unknown
+    spec = PROBES[probe_id]
+    if (not 0 <= elapsed_ms < spec.timeout_seconds * 1000
+            or len(stdout) + len(stderr) > spec.max_output_bytes or stderr):
+        return unknown
+    try:
+        summary = _aggregate(probe_id, stdout.decode("utf-8"))
+    except (ValueError, RecursionError, TypeError):
+        return unknown
+    if not accounted:
+        return {**unknown, "operation_status": "partial_success"}
+    return {**unknown, "operation_status": "succeeded", "summary": summary}

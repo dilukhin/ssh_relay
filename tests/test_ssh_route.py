@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -214,6 +215,101 @@ if paramiko is not None:
             self.start_daemon()
             self.assertTrue(self.exec("test:real-success")["ok"])
 
+        def test_offer_requires_decision_before_remote_commands(self):
+            path = self.remote_root / ".tunnelctl-peer-routes-v1.json"
+            record = {"id": "B", "host": "backup.example", "port": 22, "forward_host": "::1",
+                      "forward_port": 2222, "sha256": "SHA256:" + "A" * 43}
+            path.write_text(json.dumps({"version": 1, "routes": [record]}))
+            process = self.start_daemon(expect_session=False)
+            _, stderr = process.communicate(timeout=10)
+            self.assertEqual(1, process.returncode)
+            self.assertIn("добавлен B", stderr)
+            self.assertEqual([], self.server.commands)
+            self.overrides["SSH_RELAY_TEST_PEER_OPTIONS"] = '["--peer-routes=ignore"]'
+            self.start_daemon()
+            self.assertTrue(self.exec("test:real-success")["ok"])
+
+        def exercise_peer_failover(self, total_loss, mute=False, lose_offer=False):
+            provenance = patch.dict(os.environ, {"SSH_RELAY_SOURCE_SHA": os.environ.get("SSH_RELAY_SOURCE_SHA", "a" * 40)})
+            provenance.start()
+            self.addCleanup(provenance.stop)
+            backup_key = paramiko.RSAKey.generate(2048)
+            backup = ReverseSSHFixture(backup_key, self.server.port)
+            backup.start(Path(self.tmp.name) / "backup-known-hosts")
+            self.addCleanup(backup.stop)
+            backup.extra_key = paramiko.ECDSAKey.generate()
+            login_key = paramiko.RSAKey.generate(2048)
+            backup.reverse_key = login_key
+            identity = Path(self.tmp.name) / "backup-identity"
+            login_key.write_private_key_file(str(identity))
+            route_b = {"id": "B", "host": "127.0.0.1", "port": backup.port,
+                       "forward_host": "127.0.0.1", "forward_port": backup.forward_port,
+                       "sha256": "SHA256:" + base64.b64encode(hashlib.sha256(
+                           backup_key.asbytes()).digest()).decode().rstrip("=")}
+            self.remote_root.mkdir(exist_ok=True)
+            offer = self.remote_root / ".tunnelctl-peer-routes-v1.json"
+            offer.write_text(json.dumps({"version": 1, "routes": [route_b]}))
+            self.overrides["SSH_RELAY_TEST_PEER_OPTIONS"] = json.dumps([
+                "--peer-routes=accept", "--peer-login", "127.0.0.1", str(backup.port), "via-user", str(identity)])
+            if mute:
+                self.overrides["SSH_RELAY_TEST_PROBE"] = "1"
+            self.start_daemon()
+            before = self.verified_preflight()
+            if lose_offer:
+                self.stop_daemon()
+                self.overrides["SSH_RELAY_TEST_LOSE_OFFER"] = "1"
+                self.start_daemon()
+                self.assertEqual(backup.port, self.status()["ssh_route"]["via_port"])
+                return
+            original = self.server.execute_command
+
+            def lose_primary(channel, command):
+                if command == "test:peer-lost-result":
+                    if mute:
+                        self.forward.mute.set()
+                        original(channel, "test:real-success")
+                    elif total_loss:
+                        self.forward.stop()
+                    else:
+                        self.forward.listener.close()
+                        self.forward.drop_relay_connections()
+                else:
+                    original(channel, command)
+
+            self.server.execute_command = lose_primary
+            code, lost = self.verified_risky(before, command="test:peer-lost-result")
+            self.assertNotEqual(0, code)
+            self.assertEqual("unknown", lost["operation_status"])
+            self.wait_connected()
+            after = self.status()
+            self.assertEqual(backup.port, after["ssh_route"]["via_port"])
+            self.assertEqual(route_b["sha256"], after["verified_intermediate_identity"]["remote_host_key_sha256"])
+            self.assertGreater(after["verified_identity"]["connection_generation"], before["connection_generation"])
+            if not total_loss:
+                self.assertTrue(self.forward.reverse_client.get_transport().is_active())
+            self.assertTrue(backup.reverse_client.get_transport().is_active())
+            self.assertTrue(self.exec("test:real-success")["ok"])
+            self.assertEqual(1, self.server.commands.count("test:peer-lost-result"))
+            self.stop_daemon()
+            if mute:
+                options = json.loads(self.overrides["SSH_RELAY_TEST_PEER_OPTIONS"])
+                options.extend(["--via-identity-file", str(Path(self.tmp.name) / "missing-key")])
+                self.overrides["SSH_RELAY_TEST_PEER_OPTIONS"] = json.dumps(options)
+            self.start_daemon()
+            self.assertEqual(backup.port, self.status()["ssh_route"]["via_port"])
+
+        def test_peer_failover_missing_replies_with_open_tcp(self):
+            self.exercise_peer_failover(False, mute=True)
+
+        def test_peer_failover_during_offer(self):
+            self.exercise_peer_failover(False, lose_offer=True)
+
+        def test_peer_failover_operator_loses_primary(self):
+            self.exercise_peer_failover(False)
+
+        def test_peer_failover_complete_primary_loss(self):
+            self.exercise_peer_failover(True)
+
         def test_sftp_over_reverse_ssh(self):
             self.start_daemon()
             # Передача идёт через тот же checked route; target DNS имени .invalid невозможен.
@@ -262,6 +358,69 @@ if paramiko is not None:
             self.assertEqual(1, self.server.commands.count("test:lost-result"))
             self.assertTrue(self.exec("test:real-success")["ok"])
             self.assertEqual(1, self.server.commands.count("test:lost-result"))
+
+        @unittest.skipUnless(os.name == "posix", "Нужен системный OpenSSH.")
+        def test_native_reverse_recovers_and_rechecks_each_key(self):
+            self.forward.stop()
+            self.forward = ReverseSSHFixture(self.via_key, self.server.port)
+            self.forward.start(self.via_hosts, native=True)
+            self.overrides.update(SSH_RELAY_REAL_VIA_PORT=str(self.forward.port),
+                                  SSH_RELAY_REAL_VIA_FORWARD_PORT=str(self.forward.forward_port))
+            expected_sha = os.environ.get("SSH_RELAY_SOURCE_SHA", "a" * 40)
+            with patch.dict(os.environ, {"SSH_RELAY_SOURCE_SHA": expected_sha}):
+                self.start_daemon()
+                before = self.verified_preflight()
+                self.assertEqual(expected_sha, before["daemon_source_sha"])
+                original = self.server.execute_command
+
+                def lose_result(channel, command):
+                    if command == "test:native-lost-result":
+                        self.forward.drop_relay_connections()
+                    else:
+                        original(channel, command)
+
+                self.server.execute_command = lose_result
+                code, lost = self.verified_risky(before, command="test:native-lost-result")
+                self.assertNotEqual(0, code)
+                self.assertEqual("unknown", lost["operation_status"], lost)
+                self.wait_connected()
+                self.assertEqual(1, self.server.commands.count("test:native-lost-result"))
+
+                for hosts, alias in ((self.via_hosts, f"[127.0.0.1]:{self.forward.port}"),
+                                     (self.known_hosts, "unique-pc.invalid")):
+                    old = self.verified_preflight()
+                    original_hosts = hosts.read_text()
+                    keys = paramiko.HostKeys()
+                    keys.add(alias, self.wrong_host_key.get_name(), self.wrong_host_key)
+                    keys.save(str(hosts))
+                    try:
+                        self.forward.drop_relay_connections()
+                        deadline = time.monotonic() + 8
+                        while time.monotonic() < deadline:
+                            disconnected = self.status()
+                            if disconnected.get("ssh_status") == "disconnected":
+                                break
+                            time.sleep(0.05)
+                        self.assertEqual("disconnected", disconnected.get("ssh_status"), disconnected)
+                        self.assertIsNone(disconnected.get("verified_identity"), disconnected)
+                        self.assertIn("key", disconnected.get("last_error", "").lower(), disconnected)
+                        self.assertIsNone(self.forward.ssh_process.poll())
+                    finally:
+                        hosts.write_text(original_hosts)
+                    self.wait_connected()
+                    recovered = self.verified_preflight()
+                    self.assertGreater(recovered["connection_generation"], old["connection_generation"])
+                    self.assertEqual(old["remote_host_key_sha256"], recovered["remote_host_key_sha256"])
+                    code, stale = self.verified_risky(old)
+                    self.assertEqual(10, code, stale)
+                    self.assertEqual("not_started", stale["operation_status"], stale)
+
+                self.assertEqual(1, self.server.commands.count("test:native-lost-result"))
+                self.assertEqual(0, self.exec("test:real-success")["exit_code"])
+                self.stop_daemon()
+                self.assertFalse(core.session_file_path("ci-real-ssh").exists())
+                self.assertIsNone(self.forward.ssh_process.poll())
+                print(f"#57: OpenSSH -R, SHA {expected_sha}, unknown, ключи обоих узлов, старый pin и очистка.")
 
         @unittest.skipUnless(os.name == "posix", "Системный ssh-agent для этого опыта проверяется на Linux.")
         def test_system_openssh_reverse_tunnel_exec_and_sftp(self):

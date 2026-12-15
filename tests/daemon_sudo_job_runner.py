@@ -13,6 +13,6 @@ if os.environ.get("GITHUB_ACTIONS") != "true":
 arguments = ["daemon", "--name", "ci-sudo-job", "--host", "127.0.0.1",
              "--port", os.environ["SSH_RELAY_SUDO_JOB_TEST_PORT"], "--user", "relayci",
              "--known-hosts", os.environ["SSH_RELAY_SUDO_JOB_TEST_KNOWN_HOSTS"],
-             "--enable-sudo", "--enable-sudo-jobs"]
+             "--enable-sudo"]
 raise SystemExit(ssh_relay.build_parser().parse_args(arguments).handler(
     ssh_relay.build_parser().parse_args(arguments)))

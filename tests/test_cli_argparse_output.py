@@ -73,6 +73,12 @@ class ArgparseOutputTests(unittest.TestCase):
                     with self.subTest(entry=callback.__module__, arguments=arguments):
                         self.assertEqual(expected, self.invoke(callback, arguments))
 
+    def test_daemon_help_advertises_only_one_sudo_flag(self):
+        code, stdout, _ = self.invoke(ssh_relay.main, ["daemon", "--help"])
+        self.assertEqual(0, code)
+        self.assertIn("--enable-sudo", stdout)
+        self.assertNotIn("--enable-sudo-jobs", stdout)
+
     def test_daemon_diagnostics_keep_one_timestamp_and_exit_code(self):
         def fake_daemon(args):
             print("Событие daemon")
