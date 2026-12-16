@@ -56,13 +56,17 @@ def catalog(path):
     return recipes
 
 
-def initialize(db, sid, epoch, recipes):
+def initialize(db, sid, epoch, recipes, *, started=None):
+    if started is None:
+        started = time.time()
     with db:
         db.execute("CREATE TABLE IF NOT EXISTS worker (id INTEGER PRIMARY KEY, sid, epoch, beat, recipes)")
         db.execute("""CREATE TABLE IF NOT EXISTS jobs (
             name TEXT PRIMARY KEY, target, sid, instance, recipe, command_sha256, epoch,
             state, exit_code, cancel DEFAULT 0, log BLOB DEFAULT X'')""")
         db.execute("CREATE INDEX IF NOT EXISTS by_state ON jobs(state)")
+        db.execute("""CREATE TABLE IF NOT EXISTS worker_timing (
+            id INTEGER PRIMARY KEY, epoch TEXT NOT NULL, started REAL NOT NULL, ready REAL NOT NULL)""")
         old = db.execute("SELECT sid FROM worker").fetchone()
         if old and old[0] != sid:
             raise ValueError("Изменился владелец очереди.")
@@ -70,6 +74,32 @@ def initialize(db, sid, epoch, recipes):
         db.execute("UPDATE jobs SET state='unknown' WHERE state IN ('queued','starting','running')")
         db.execute("INSERT OR REPLACE INTO worker VALUES (1,?,?,?,?)",
                    (sid, epoch, time.time(), json.dumps({k: digest(v) for k, v in recipes.items()})))
+
+    # Очередь уже доступна другим соединениям. При сбое между фиксациями
+    # старое время нельзя приписать новому процессу, так как epoch изменился.
+    with db:
+        db.execute("INSERT OR REPLACE INTO worker_timing VALUES (1,?,?,?)",
+                   (epoch, started, time.time()))
+
+
+def readiness(db, sid):
+    """Только локальная диагностика последнего запуска без имён, SID и содержимого очереди."""
+    unknown = {"status": "unknown"}
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_timing'").fetchone():
+        return unknown
+    row = db.execute("""SELECT t.started,t.ready,w.beat FROM worker w
+        JOIN worker_timing t ON t.id=w.id AND t.epoch=w.epoch
+        WHERE w.id=1 AND w.sid=?""", (sid,)).fetchone()
+    if not row:
+        return unknown
+    started, ready, beat = row
+    now = time.time()
+    if (any(type(x) not in (int, float) for x in row) or not 0 < started <= ready <= now
+            or not (beat == 0 or started <= beat <= now)):
+        return unknown
+    status = "stopped" if not beat else ("recent" if now - beat < 10 else "stale")
+    return {"status": status, "started_unix": started, "ready_unix": ready,
+            "last_beat_unix": beat or None}
 
 
 def request(db, sid, msg):
@@ -189,12 +219,13 @@ def execute(db, row, argv):
 def serve(db, sid, once):
     import msvcrt
 
+    started = time.time()
     recipes = catalog(ROOT / "jobs.json")
     epoch = uuid.uuid4().hex
     with (ROOT / "spool" / "worker.lock").open("a+b") as guard:
         guard.seek(0)
         msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
-        initialize(db, sid, epoch, recipes)
+        initialize(db, sid, epoch, recipes, started=started)
         if sys.stdout and sys.stdout.isatty():
             print("Исполнитель Windows готов принимать задания.", flush=True)
         last_beat = time.monotonic()

@@ -60,6 +60,36 @@ class WindowsJobTests(unittest.TestCase):
     def row(self):
         return self.db.execute("SELECT * FROM jobs").fetchone()
 
+    def test_ready_time_is_stable_across_heartbeats(self):
+        with patch.object(worker.time, "time", return_value=101):
+            worker.initialize(self.db, SID, "second", {}, started=100)
+        self.db.execute("UPDATE worker SET beat=123")
+        with patch.object(worker.time, "time", return_value=125):
+            row = worker.readiness(self.db, SID)
+            self.assertEqual(row, {"status": "recent", "started_unix": 100,
+                                   "ready_unix": 101, "last_beat_unix": 123})
+            self.assertEqual(worker.readiness(self.db, "other"), {"status": "unknown"})
+        with patch.object(worker.time, "time", return_value=133):
+            self.assertEqual(worker.readiness(self.db, SID)["status"], "stale")
+        self.db.execute("UPDATE worker SET beat=0")
+        self.assertEqual(worker.readiness(self.db, SID)["status"], "stopped")
+        self.assertEqual(worker.readiness(self.db, SID)["ready_unix"], 101)
+
+    def test_legacy_or_interrupted_start_has_no_timing_claim(self):
+        self.db.execute("UPDATE worker SET epoch='unrecorded'")
+        self.assertEqual(worker.readiness(self.db, SID), {"status": "unknown"})
+        self.db.execute("DROP TABLE worker_timing")
+        self.assertEqual(worker.readiness(self.db, SID), {"status": "unknown"})
+        worker.initialize(self.db, SID, "new", {"safe": self.argv})
+        self.assertEqual(worker.readiness(self.db, SID)["status"], "recent")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM worker_timing").fetchone()[0], 1)
+
+    def test_invalid_times_are_unknown(self):
+        for value in (0, "private", float("inf")):
+            with self.subTest(value=value):
+                self.db.execute("UPDATE worker_timing SET ready=?", (value,))
+                self.assertEqual(worker.readiness(self.db, SID), {"status": "unknown"})
+
     def test_loss_then_read_after_daemon_restart(self):
         self.drop = True
         self.assertIn("unknown", self.cli("start", "safe", code=1))
