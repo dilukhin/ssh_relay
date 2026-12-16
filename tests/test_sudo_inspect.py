@@ -162,7 +162,7 @@ class SummaryTests(unittest.TestCase):
         for name, data, expected in (
             ("nft_summary", b'{"nftables":[{"table":{"name":"private"}},{"rule":{"comment":"private"}}]}',
              {"table": 1, "chain": 0, "rule": 1}),
-            ("iptables_v4_summary", b"*filter\n:INPUT ACCEPT [0:0]\n-A INPUT private\nCOMMIT\n",
+            ("iptables_v4_summary", b"*filter\n:INPUT ACCEPT [0:0]\n:private - [0:0]\n-A INPUT -j private\nCOMMIT\n",
              {"tables": 1, "rules": 1}),
             ("iptables_v6_summary", b"*filter\n# private\nCOMMIT\n", {"tables": 1, "rules": 0}),
             ("ufw_summary", b"Status: inactive\n", {"active": False}),
@@ -175,6 +175,40 @@ class SummaryTests(unittest.TestCase):
                 self.assertEqual(self.result(name, data, accounted=False),
                                  {"operation_status": "partial_success", "policy": "UNKNOWN"})
 
+    def test_nonfinite_json_never_becomes_a_count(self):
+        for value in (b"NaN", b"Infinity", b"-Infinity", b"1e400", b"-1e400"):
+            with self.subTest(value=value):
+                data = b'{"nftables":[{"rule":{"x":' + value + b'}}]}'
+                self.assertEqual(self.result("nft_summary", data),
+                                 {"operation_status": "unknown", "policy": "UNKNOWN"})
+        self.assertEqual(self.result("nft_summary", b'{"nftables":[{"rule":{"x":1.5}}]}')["operation_status"],
+                         "succeeded")
+
+    def test_table_scope_and_complete_rule(self):
+        data = (b"*filter\n:INPUT ACCEPT [1:4]\n:user-chain - [0:0]\n"
+                b"-A INPUT -p tcp -m tcp --dport 443 -j user-chain\n"
+                b"-A user-chain -j RETURN\nCOMMIT\n"
+                b"*other\n:INPUT DROP [0:0]\n-A INPUT\nCOMMIT\n")
+        for family in ("iptables_v4_summary", "iptables_v6_summary"):
+            for eol in (b"\n", b"\r\n"):
+                with self.subTest(family=family, eol=eol):
+                    result = self.result(family, data.replace(b"\n", eol))
+                    self.assertEqual(result, {"operation_status": "succeeded", "policy": "UNKNOWN",
+                                              "summary": {"tables": 2, "rules": 3}})
+
+    def test_reject_ambiguous_tables_in_both_families(self):
+        prefix = b"*filter\n:INPUT ACCEPT [0:0]\n"
+        for family in ("iptables_v4_summary", "iptables_v6_summary"):
+            for broken in (b"-A ", b":", b"-A -j ACCEPT", b"-A MISSING -j ACCEPT",
+                           b"-A INPUT -j", b"-A INPUT -j -p", b"-A INPUT -j MISSING",
+                           b"-A INPUT -j ACCEPT extra", b"-A INPUT -p", b"-A INPUT --unknown x",
+                           b":INPUT DROP [0:0]", b":OTHER BAD [0:0]", b":BAD - [x:0]",
+                           b"-A INPUT\n:OTHER - [0:0]", b"-A INPUT\x0b-A INPUT",
+                           b"COMMIT\n*filter", b"COMMIT\n*other\n-A INPUT -j ACCEPT"):
+                with self.subTest(family=family, broken=broken):
+                    self.assertEqual(self.result(family, prefix + broken + b"\nCOMMIT\n"),
+                                     {"operation_status": "unknown", "policy": "UNKNOWN"})
+
     def test_ambiguity_failure_and_budgets_are_closed(self):
         unknown = {"operation_status": "unknown", "policy": "UNKNOWN"}
         for kw in (dict(complete=False), dict(complete=1), dict(exit_code=False), dict(exit_code=1),
@@ -184,6 +218,9 @@ class SummaryTests(unittest.TestCase):
         for name, data in (
             ("nft_summary", b'{"nftables":[],"nftables":[]}'),
             ("nft_summary", b'{"nftables":[{"private":{}}]}'),
+            ("nft_summary", b'{"nftables":[{"rule":{"x":NaN}}]}'),
+            ("iptables_v4_summary", b"*filter\n-A \nCOMMIT\n"),
+            ("iptables_v6_summary", b"*filter\n:\nCOMMIT\n"),
             ("nft_summary", b"[" * 2000), ("nft_summary", b"\xff"),
             ("iptables_v4_summary", b"*filter\n-A INPUT private\n"),
             ("iptables_v6_summary", b"*one\n*two\nCOMMIT\n"),

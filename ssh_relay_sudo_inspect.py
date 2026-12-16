@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import uuid
 from dataclasses import dataclass
@@ -129,12 +130,81 @@ def _unique(pairs):
     return result
 
 
+def _finite_number(text):
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError
+    return number
+
+
+_CHAIN = r"[A-Za-z0-9_][A-Za-z0-9_.:+-]*"
+_DECLARATION = re.compile(rf":({_CHAIN}) (ACCEPT|DROP|-) \[[0-9]+:[0-9]+\]")
+_APPEND = re.compile(rf"-A ({_CHAIN})(?: (.+))?")
+
+
+def _count_tables(data: str) -> dict:
+    """Считаем объявления и ссылки внутри таблицы. Смысл условий правила не выводим."""
+    tables = set()
+    chains = None
+    rules = 0
+    for line in data.replace("\r\n", "\n").split("\n"):
+        if not line:
+            continue
+        if not line.isprintable():
+            raise ValueError
+        if line.startswith("#"):
+            continue
+        if chains is None:
+            if not re.fullmatch(r"\*[A-Za-z0-9_]+", line) or line in tables:
+                raise ValueError
+            tables.add(line)
+            chains = set()
+            appending = False
+        elif line == "COMMIT":
+            chains = None
+        elif not appending and (decl := _DECLARATION.fullmatch(line)):
+            name = decl[1]
+            if name in chains:
+                raise ValueError
+            chains.add(name)
+        elif (rule := _APPEND.fullmatch(line)) and rule[1] in chains:
+            appending = True
+            if rule[2] is not None:
+                _check_tail(rule[2], chains)
+            rules += 1
+        else:
+            raise ValueError
+    if chains is not None or not tables:
+        raise ValueError
+    return {"tables": len(tables), "rules": rules}
+
+
+def _check_tail(tail: str, chains: set[str]) -> None:
+    """Узкое подмножество вывода без кавычек, инверсии и расширений целей."""
+    fields = tail.split(" ")
+    if len(fields) % 2:
+        raise ValueError
+    for i in range(0, len(fields), 2):
+        option, value = fields[i:i + 2]
+        if option in ("-j", "-g"):
+            if i + 2 != len(fields):
+                raise ValueError
+            if value not in chains and not (option == "-j" and value in {"ACCEPT", "DROP", "RETURN"}):
+                raise ValueError
+        elif option in ("-i", "-o", "-p", "-m", "-s", "-d", "--sport", "--dport", "--ctstate", "--state"):
+            if not re.fullmatch(r"[a-zA-Z0-9_:.+][a-zA-Z0-9_./,:+-]*", value):
+                raise ValueError
+        else:
+            raise ValueError
+
+
 def _aggregate(probe_id: str, data: str) -> dict:
     """Выводим только счётчики или признак активности, без строк из источника."""
     if not data.strip() or "\0" in data:
         raise ValueError
     if probe_id == "nft_summary":
-        obj = json.loads(data, object_pairs_hook=_unique)
+        obj = json.loads(data, object_pairs_hook=_unique, parse_constant=_finite_number,
+                         parse_float=_finite_number)
         if type(obj) is not dict or set(obj) != {"nftables"} or type(obj["nftables"]) is not list:
             raise ValueError
         counts = {"table": 0, "chain": 0, "rule": 0}
@@ -149,25 +219,9 @@ def _aggregate(probe_id: str, data: str) -> dict:
             elif kind not in {"metainfo", "set", "map", "element", "counter", "flowtable", "quota"}:
                 raise ValueError
         return counts
-    lines = data.splitlines()
     if probe_id in ("iptables_v4_summary", "iptables_v6_summary"):
-        tables = rules = 0
-        opened = False
-        for line in lines:
-            if not line or line.startswith("#"):
-                continue
-            if not opened and re.fullmatch(r"\*[A-Za-z0-9_]+", line):
-                opened = True
-                tables += 1
-            elif opened and line == "COMMIT":
-                opened = False
-            elif opened and line.startswith("-A "):
-                rules += 1
-            elif not (opened and line.startswith(":")):
-                raise ValueError
-        if opened or not tables:
-            raise ValueError
-        return {"tables": tables, "rules": rules}
+        return _count_tables(data)
+    lines = data.splitlines()
     if probe_id == "ufw_summary":
         statuses = [line for line in lines if line.startswith("Status:")]
         if statuses not in (["Status: active"], ["Status: inactive"]) or statuses[0] != lines[0]:
