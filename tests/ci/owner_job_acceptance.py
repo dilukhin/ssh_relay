@@ -1,9 +1,14 @@
 """Совместный испытательный запуск с журналом agent-safe и владельцем разрешения."""
 
+import hashlib
 import json
+import shlex
+import sqlite3
 import os
 from pathlib import Path
-import pwd
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import secrets
 import subprocess
 import sys
@@ -18,13 +23,20 @@ from owner_job_gate import Dispatch, Refusal, adapter
 from agent_safe.core.journal import Journal
 import ssh_relay
 
-RELAY = f"{sys.executable} {ROOT / 'ssh_relay.py'}"
+RELAY = shlex.join([Path(sys.executable).as_posix(), (ROOT / "ssh_relay.py").as_posix()])
 INSTALL = "DEBIAN_FRONTEND=noninteractive apt-get -y --reinstall install hello"
 VERIFY = """dpkg-query -W -f='{"installed":true}' hello"""
 
 
 def params(root, pin, current, command=INSTALL):
-    return dict(owner_uid=os.getuid(), agent_uid=pwd.getpwnam("nobody").pw_uid,
+    # Эти числа моделируют роли в процессе. Они не подтверждают SID Windows.
+    owner, agent = 1001, 1002
+    if sys.platform == "linux" and os.environ.get("SSH_RELAY_SUDO_JOB_E2E") == "1":
+        import pwd
+        owner, agent = os.getuid(), pwd.getpwnam("nobody").pw_uid
+    return dict(owner_uid=owner, agent_uid=agent,
+                expected_state_json='{"assertions":{"installed":true}}',
+                verify_remote_command=VERIFY, recovery_plan="Проверить dpkg --audit",
                 host_id=str(uuid.uuid4()), relay=RELAY, journal=Journal(root),
                 pin=pin, current=current, job_id=str(uuid.uuid4()), transaction_id=str(uuid.uuid4()),
                 command=command, action="start")
@@ -40,8 +52,9 @@ def start(data, run):
     # Перехват только в стенде. Флаг адаптера сам по себе не пропускает вызов.
     with patch.object(adapter, "_run", run):
         return adapter.start(RELAY, data["command"], **options(data), host_label="ci",
-                             expected_state_json='{"assertions":{"installed":true}}',
-                             verify_remote_command=VERIFY, recovery_plan="Проверить dpkg --audit",
+                             expected_state_json=data["expected_state_json"],
+                             verify_remote_command=data["verify_remote_command"],
+                             recovery_plan=data["recovery_plan"],
                              approved=True)
 
 
@@ -57,6 +70,110 @@ class AdmissionTests(unittest.TestCase):
                              daemon_instance_id=str(uuid.uuid4()), connection_generation=1)
         pin.write_text(json.dumps(self.identity))
         self.data = params(root, pin, lambda: self.identity)
+
+    def test_display_and_journal_are_bound(self):
+        gate = Dispatch(**self.data)
+        with self.assertRaises(Refusal):
+            gate.review(gate.agent)
+        view = gate.review(gate.uid)["review"]
+        self.assertEqual(view["expected_state"]["assertions"], {"installed": True})
+        self.assertEqual(view["daemon_source_sha"], self.identity["daemon_source_sha"])
+        self.assertTrue(view["trusted_known_hosts"])
+        self.assertIsNone(view["start_instance"])
+        gate.decide(gate.uid, "approve")
+
+        def check(argv, cwd, timeout):
+            original = gate._previous()
+            for group, field, replacement in (
+                ("command", "verify_command_sha256", "0"*64),
+                ("undo", "recovery_plan_sha256", "0"*64),
+                ("expected_state", "assertions", {"installed": 1}),
+                ("metadata", "original_target", {}),
+            ):
+                changed = json.loads(json.dumps(original))
+                changed[group][field] = replacement
+                gate.journal.append_raw(changed)
+                with self.subTest(field=field), self.assertRaisesRegex(Refusal, "PLAN_CHANGED"):
+                    gate.reserve(argv, cwd)
+            self.assertFalse(gate.database.exists())
+            raise Refusal("TEST_COMPLETE")
+        with self.assertRaisesRegex(Refusal, "TEST_COMPLETE"):
+            start(self.data, check)
+
+    def test_stop_bound_to_observed_instance(self):
+        gate = Dispatch(**self.data)
+        gate.decide(gate.uid, "approve")
+
+        def check(argv, cwd, timeout):
+            gate.reserve(argv, cwd)
+            record = gate._previous()
+            meta = record["metadata"]
+            witness = dict(schema_version=1, job_id=gate.job, transaction_id=gate.txn,
+                           command_sha256=gate.command_hash, target=meta["original_target"],
+                           boot_id=str(uuid.uuid4()), phase="start",
+                           unit="ssh-relay-sudo-" + uuid.UUID(gate.job).hex + ".service")
+            def record_instance(invocation):
+                witness["invocation_id"] = invocation
+                full = dict(witness, witness_sha256=hashlib.sha256(gate._encode(witness)).hexdigest())
+                meta["sudo_job"] = adapter._summary({}, dict(state="running", start_witness=full), None)
+                gate.journal.append_raw(record)
+            record_instance("a"*32)
+            data = dict(self.data, action="stop")
+            stop = Dispatch(**data)
+            self.assertEqual(stop.review(stop.uid)["review"]["start_instance"]["invocation_id"], "a"*32)
+            stop.decide(stop.uid, "approve")
+            record_instance("b"*32)
+            with self.assertRaisesRegex(Refusal, "INSTANCE_CHANGED"):
+                stop.reserve(stop.argv, cwd)
+            fresh = Dispatch(**data)
+            fresh.decide(fresh.uid, "approve")
+            fresh.reserve(fresh.argv, cwd)
+            with self.assertRaises(Refusal):
+                fresh.reserve(fresh.argv, cwd)
+            raise Refusal("TEST_COMPLETE")
+        with self.assertRaisesRegex(Refusal, "TEST_COMPLETE"):
+            start(self.data, check)
+
+    def test_expiry_after_durable_consumption(self):
+        now = [0]
+        gate = Dispatch(**self.data, clock=lambda: now[0])
+        gate.decide(gate.uid, "approve")
+        def check(argv, cwd, timeout):
+            def current():
+                if gate.database.exists():
+                    now[0] = 60
+                return self.identity
+            gate.current = current
+            with self.assertRaisesRegex(Refusal, "REQUEST_EXPIRED"):
+                gate.reserve(argv, cwd)
+            with closing(sqlite3.connect(gate.database)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM spent").fetchone()[0], 1)
+            other = Dispatch(**self.data)
+            other.decide(other.uid, "approve")
+            with self.assertRaisesRegex(Refusal, "ALREADY_SPENT"):
+                other.reserve(argv, cwd)
+            raise Refusal("TEST_COMPLETE")
+        with self.assertRaisesRegex(Refusal, "TEST_COMPLETE"):
+            start(self.data, check)
+
+    def test_racing_independent_approvals_share_one_slot(self):
+        gates = [Dispatch(**self.data) for _ in range(2)]
+        for gate in gates:
+            gate.decide(gate.uid, "approve")
+        def check(argv, cwd, timeout):
+            barrier = threading.Barrier(2)
+            def reserve(gate):
+                barrier.wait(timeout=5)
+                try:
+                    gate.reserve(argv, cwd)
+                    return "one"
+                except Refusal as exc:
+                    return str(exc)
+            with ThreadPoolExecutor(2) as pool:
+                self.assertCountEqual(pool.map(reserve, gates), ["one", "ALREADY_SPENT"])
+            raise Refusal("TEST_COMPLETE")
+        with self.assertRaisesRegex(Refusal, "TEST_COMPLETE"):
+            start(self.data, check)
 
     def test_denial_expiry_and_drift_before_send(self):
         now = [0]
