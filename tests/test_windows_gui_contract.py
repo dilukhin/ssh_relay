@@ -9,7 +9,8 @@ import re
 import sqlite3
 import tempfile
 
-from ci.windows_gui_console import Console, demo
+from ci.windows_gui_console import Console, demo, run_demo
+from unittest.mock import patch
 import unittest
 
 from ssh_relay_verified_identity import matches, validate_expected
@@ -217,13 +218,36 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(demo(lambda: current, self.fail), current.refusal())
             self.assertTrue(current.refusal())
 
-    def test_expiry_relogin_sid_and_visibility_are_separate(self):
+    def test_denial_if_console_changed_before_prompt(self):
         for changes in (dict(authentication=234), dict(sid_hash="a"*64), dict(flags=0)):
             snapshots = iter([self.base, replace(self.base, **changes)])
-            self.assertEqual(demo(lambda: next(snapshots), lambda _: True), "context_changed")
-        times = iter([1, 61])
-        self.assertEqual(demo(lambda: self.base, lambda _: True, lambda: next(times)), "context_changed")
-        for answers, result in (([False], "declined"), ([True, False], "unknown"),
-                                ([True, True], "owner_confirmed")):
-            replies = iter(answers)
-            self.assertEqual(demo(lambda: self.base, lambda _: next(replies)), result)
+            self.assertEqual(demo(lambda: next(snapshots), self.fail, show=lambda _: None),
+                             "context_changed")
+
+    def test_one_prompt_with_persistent_reference(self):
+        for button, expected in ((6, "owner_confirmed"), (7, "code_mismatch"),
+                                 (2, "cancelled"), (0, "unverified"), (1, "unverified")):
+            seen = []
+            def ask(value):
+                seen.append(("window", value))
+                return button
+            with self.subTest(button=button), patch("ci.windows_gui_console.secrets.randbelow", return_value=7):
+                self.assertEqual(demo(lambda: self.base, ask, show=lambda v: seen.append(("console", v))),
+                                 expected)
+                self.assertEqual(seen, [("console", "0007"), ("window", "0007")])
+
+    def test_expiry_and_context_change_override_yes(self):
+        for elapsed, expected in ((59.9, "owner_confirmed"), (60, "expired"), (61, "expired")):
+            times = iter([1, 1 + elapsed])
+            self.assertEqual(demo(lambda: self.base, lambda _: 6, lambda: next(times),
+                                  show=lambda _: None), expected)
+        snapshots = iter([self.base, self.base, replace(self.base, authentication=234)])
+        self.assertEqual(demo(lambda: next(snapshots), lambda _: 6, show=lambda _: None),
+                         "context_changed")
+
+    def test_no_dialog_when_input_or_reference_is_redirected(self):
+        for input_tty, error_tty in ((True, False), (False, True), (False, False)):
+            with patch("sys.stdin.isatty", return_value=input_tty), patch(
+                "sys.stderr.isatty", return_value=error_tty
+            ), patch("ci.windows_gui_console.snapshot", side_effect=AssertionError):
+                self.assertEqual(run_demo(), "no_local_console")

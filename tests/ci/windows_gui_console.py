@@ -1,4 +1,4 @@
-"""Приёмка #61. Только текущий процесс Windows и два фиксированных диалога."""
+"""Приёмка #61. Только текущий процесс Windows и одно контрольное окно."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import json
 import os
 import sys
 import time
-import uuid
+import secrets
 
 
 @dataclass(frozen=True)
@@ -117,29 +117,48 @@ def snapshot():
     return Console(session, sid_hash, auth, console, protocol, state, flags, elevated)
 
 
-def demo(read, ask, clock=time.monotonic):
+def show_reference(marker):
+    print("Сравните число в окне с числом ниже. Запоминать его не нужно.", file=sys.stderr)
+    print(f"\n    Код в консоли     {marker}\n", file=sys.stderr, flush=True)
+
+
+def demo(read, ask, clock=time.monotonic, show=show_reference):
     before = read()
     refusal = before.refusal()
     if refusal:
         return refusal
-    deadline = clock() + 60
-    marker = uuid.uuid4().hex[:8]
-    if not ask(f"Показать одно контрольное окно в текущей консоли? Код {marker}"):
-        return "declined"
-    if read() != before or clock() >= deadline:
+    marker = f"{secrets.randbelow(10000):04d}"
+    show(marker)
+    if read() != before:
         return "context_changed"
-    if not ask(f"Видите контрольное окно с кодом {marker}?"):
-        return "unknown"
-    if read() != before or clock() >= deadline:
-        return "unknown"
-    return "owner_confirmed"
+    deadline = clock() + 60
+    answer = ask(marker)
+    if read() != before:
+        return "context_changed"
+    if clock() >= deadline:
+        return "expired"
+    # Ошибка вызова Windows или неизвестный ответ не означают отказ владельца.
+    return {6: "owner_confirmed", 7: "code_mismatch", 2: "cancelled"}.get(answer, "unverified")
 
 
-def prompt(message):
-    # Содержимое окон не приходит по SSH. Второй вариант («Нет») выбран по умолчанию.
-    box = c.WinDLL("user32").MessageBoxW
+def prompt(marker):
+    message = (f"Код в окне     {marker}\n\n"
+               "Сравните с числом в консоли. Если нужно, сдвиньте это окно.\n"
+               "Ответьте в течение 60 секунд.\n\n"
+               "Да — числа совпадают.\nНет — числа разные.\n"
+               "Отмена — сравнить не удалось.\n\n"
+               "Это проверка видимости. Запуск программ не разрешается.")
+    box = c.WinDLL("user32", use_last_error=True).MessageBoxW
     box.argtypes = [c.c_void_p, c.c_wchar_p, c.c_wchar_p, c.c_uint]
-    return box(None, message, "ssh_relay — локальная проверка окна", 0x124) == 6
+    box.restype = c.c_int
+    # Да / Нет / Отмена. По умолчанию выбрана третья кнопка.
+    return box(None, message, "ssh_relay — совпадают ли числа?", 0x00000003 | 0x00000200)
+
+
+def run_demo():
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        return "no_local_console"
+    return demo(snapshot, prompt)
 
 
 def main():
@@ -150,7 +169,7 @@ def main():
         if process_session() == 0:
             result = "session_zero"
         elif args.demo:
-            result = demo(snapshot, prompt) if sys.stdin.isatty() else "no_local_console"
+            result = run_demo()
         else:
             result = snapshot().refusal() or "eligible"
     except (OSError, ValueError, AttributeError):
