@@ -178,7 +178,9 @@ def install(core: Any) -> None:
     original_remove_session_file = core.remove_session_file
     original_write_session = core.write_session
 
-    guard_lock = threading.Lock()
+    # В одном процессе регистрация, восстановление и штатное удаление
+    # не должны обгонять друг друга. start_guard и stop_guard входят повторно.
+    guard_lock = threading.RLock()
     guards: dict[str, tuple[str, threading.Event]] = {}
 
     def stop_guard(name: str, expected_token: str) -> None:
@@ -208,7 +210,10 @@ def install(core: Any) -> None:
             reported_error: str | None = None
             while not stop_event.wait(SESSION_GUARD_INTERVAL):
                 try:
-                    restored = restore_session_file_if_missing(core, name, snapshot)
+                    with guard_lock:
+                        if stop_event.is_set():
+                            return
+                        restored = restore_session_file_if_missing(core, name, snapshot)
                 except Exception as exc:
                     error_text = f"{exc.__class__.__name__}: {exc}"
                     if error_text != reported_error:
@@ -231,17 +236,19 @@ def install(core: Any) -> None:
         ).start()
 
     def protected_write_session(name: str, session: dict[str, Any]) -> Path:
-        path = original_write_session(name, session)
-        start_guard(name, session)
-        return path
+        with guard_lock:
+            path = original_write_session(name, session)
+            start_guard(name, session)
+            return path
 
     def protected_remove_session_file(name: str, expected_token: str | None = None) -> None:
         # Локальный timeout не доказывает, что daemon умер. Удалять регистрацию
         # разрешено только владельцу токена при штатном завершении daemon.
         if expected_token is None:
             return
-        stop_guard(name, expected_token)
-        original_remove_session_file(name, expected_token)
+        with guard_lock:
+            stop_guard(name, expected_token)
+            original_remove_session_file(name, expected_token)
 
     def protected_request_daemon(
         session: dict[str, Any],
