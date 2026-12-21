@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import sys
+import time
 from pathlib import Path, PureWindowsPath
 
 
@@ -50,17 +51,23 @@ def inspect_path(path, directory=False):
     return info
 
 
-def digest(stream, length):
+def check_time(deadline):
+    check(time.monotonic() < deadline, 19)
+
+
+def digest(stream, length, deadline):
     result = hashlib.sha256()
     while length:
+        check_time(deadline)
         block = stream.read(min(length, 1024 * 1024))
         check(block, 13)
         result.update(block)
         length -= len(block)
+    check_time(deadline)
     return result.hexdigest()
 
 
-def download(path, req):
+def download(path, req, deadline):
     info = inspect_path(path)
     check(info is not None, 15)
     size, mtime = info.st_size, info.st_mtime_ns
@@ -70,7 +77,7 @@ def download(path, req):
     with path.open("rb") as stream:
         check(os.path.samestat(info, os.fstat(stream.fileno())), 13)
         if req["phase"] == "probe":
-            checksum = digest(stream, offset)
+            checksum = digest(stream, offset, deadline)
             result = f"{size} {mtime} {checksum}\n".encode("ascii")
         else:
             check((size, mtime) == (req["expected_size"], req["expected_mtime"]), 13)
@@ -81,7 +88,7 @@ def download(path, req):
         return result
 
 
-def upload(path, req, data):
+def upload(path, req, data, deadline):
     part = path.with_name(f".{path.name}.ssh-relay.part")
     target = inspect_path(path)
     info = inspect_path(part)
@@ -109,7 +116,7 @@ def upload(path, req, data):
             stream.flush()
             offset += len(data)
         else:
-            check(digest(stream, offset) == req["sha256"], 14)
+            check(digest(stream, offset, deadline) == req["sha256"], 14)
         check(os.fstat(stream.fileno()).st_size == offset, 13)
         if phase == "finish":
             check(offset == total, 13)
@@ -117,6 +124,7 @@ def upload(path, req, data):
     if phase == "finish":
         # В Windows rename отказывает при существующем назначении.
         check(os.path.samestat(info, part.lstat()), 13)
+        check_time(deadline)
         if req["overwrite"]:
             os.replace(part, path)
         else:
@@ -126,17 +134,20 @@ def upload(path, req, data):
 
 def main():
     check(sys.version_info >= (3, 12), 17)
+    started = time.monotonic()
     raw = sys.stdin.buffer
     req = json.loads(raw.readline(65536))
+    deadline = started + req["timeout"]
     path = checked_path(req["path"])
     length = req["length"]
     check(0 <= length <= 1024 * 1024, 13)
     data = raw.read(length)
     check(len(data) == length, 13)
+    check_time(deadline)
     if req["kind"] == "download":
-        result = download(path, req)
+        result = download(path, req, deadline)
     else:
-        result = upload(path, req, data)
+        result = upload(path, req, data, deadline)
     sys.stdout.buffer.write(result)
 
 

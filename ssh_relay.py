@@ -400,12 +400,17 @@ def _transfer_remaining(started: float, total_timeout: float) -> float:
     return remaining
 
 
+class _UploadRejected(RelayError):
+    """Помощник явно отказался публиковать файл до переименования."""
+
+
 def _transfer_request(
     session: dict[str, Any],
     action: str,
     *,
     idle_timeout: float,
     remaining: float,
+    final_upload: bool = False,
     **payload: Any,
 ) -> dict[str, Any]:
     response_timeout = max(1.0, min(idle_timeout, remaining)) + 2.0
@@ -417,12 +422,17 @@ def _transfer_request(
             **payload,
         )
     except DaemonUnavailableError as exc:  # noqa: F405
+        if final_upload:
+            raise RelayError("Не получен ответ daemon на запрос финальной записи.") from exc
         raise RelayError(  # noqa: F405
             "Daemon не подтвердил прогресс текущего чанка в контрольный интервал. "
             "Результат чанка неизвестен; не повторяйте передачу вслепую, сначала проверьте частичный файл."
         ) from exc
     if not result.get("ok"):
-        raise RelayError(str(result.get("protocol_error", "неизвестная ошибка передачи")))  # noqa: F405
+        message = str(result.get("protocol_error", "неизвестная ошибка передачи"))
+        if action == "upload" and result.get("upload_rejected") is True:
+            raise _UploadRejected(message)
+        raise RelayError(message)  # noqa: F405
     return result
 
 
@@ -443,15 +453,22 @@ def _partial_size(path: Path) -> int:
     return info.st_size
 
 
-def _prefix_hash(path: Path, size: int):
+def _prefix_hash(path: Path, size: int, *, deadline: float):
+    def check_time():
+        if time.monotonic() >= deadline:
+            raise RelayError("Превышен общий аварийный предел передачи при проверке SHA-256.")
+
+    check_time()
     checksum = hashlib.sha256()
     with path.open("rb") as stream:
         while size:
+            check_time()
             block = stream.read(min(size, relay_transfers.TRANSFER_CHUNK_SIZE))
             if not block:
                 raise RelayError("Файл короче проверяемой части.")
             checksum.update(block)
             size -= len(block)
+    check_time()
     return checksum
 
 
@@ -544,7 +561,10 @@ def download_cmd(args: argparse.Namespace) -> int:
         remote_mtime = int(probe.get("remote_mtime", 0) or 0)
         windows_exec = args.windows and backend == "exec-stream"
         if args.resume:
-            if offset > total_size or _prefix_hash(partial, offset).hexdigest() != probe.get("sha256"):
+            if offset > total_size:
+                raise RelayError("Частичный файл длиннее удалённого файла.")
+            prefix = _prefix_hash(partial, offset, deadline=started + total_timeout)
+            if prefix.hexdigest() != probe.get("sha256"):
                 raise RelayError("SHA-256 частичного файла не совпадает с началом удалённого файла.")
         elif partial.exists():
             partial_size = partial.stat().st_size
@@ -556,7 +576,7 @@ def download_cmd(args: argparse.Namespace) -> int:
                 )
             partial.unlink()
 
-        reporter = relay_transfers.ProgressPrinter(started=started)
+        reporter = relay_transfers.ProgressPrinter(started=started, initial_offset=offset)
         reporter.maybe_print(offset, total_size, force=True)
         with partial.open("r+b" if args.resume else "xb") as output:
             if args.resume:
@@ -636,7 +656,10 @@ def download_cmd(args: argparse.Namespace) -> int:
             raise RelayError("Удалённый файл изменился перед финальной заменой: изменилось время модификации.")  # noqa: F405
 
         if windows_exec:
-            if _partial_size(partial) != total_size or _prefix_hash(partial, total_size).hexdigest() != final_probe.get("sha256"):
+            if _partial_size(partial) != total_size:
+                raise RelayError("Размер частичного файла изменился перед проверкой SHA-256.")
+            checksum = _prefix_hash(partial, total_size, deadline=started + total_timeout)
+            if checksum.hexdigest() != final_probe.get("sha256"):
                 raise RelayError("Не совпадает SHA-256 скачанного файла. Назначение сохранено.")
             _transfer_remaining(started, total_timeout)
         if target.exists() and not args.overwrite:
@@ -693,6 +716,7 @@ def _upload_envelope(
 
 def upload_cmd(args: argparse.Namespace) -> int:
     remote_partial: str | None = None
+    finish_pending = False
     try:
         session_name = validate_session_name(args.name)  # noqa: F405
         session = read_session(session_name)  # noqa: F405
@@ -757,7 +781,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
             if type(partial_size) is not int or not 0 <= partial_size <= total_size:
                 raise RelayError("Для докачки нужен частичный файл не длиннее исходного.")
             offset = partial_size
-            checksum = _prefix_hash(source, offset)
+            checksum = _prefix_hash(source, offset, deadline=started + total_timeout)
         elif partial_size is not None and not args.discard_partial:
             raise RelayError(  # noqa: F405
                 f"Найден частичный удалённый файл {remote_partial} размером {int(partial_size)} байт; "
@@ -791,7 +815,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
             create_dirs=bool(args.create_dirs),
         )
         remote_partial = str(begin.get("partial_path") or remote_partial or "") or None
-        reporter = relay_transfers.ProgressPrinter(started=started)
+        reporter = relay_transfers.ProgressPrinter(started=started, initial_offset=offset)
         if args.resume and begin.get("bytes_uploaded") != offset:
             raise RelayError("Daemon не подтвердил смещение докачки.")
         reporter.maybe_print(offset, total_size, force=True)
@@ -841,9 +865,13 @@ def upload_cmd(args: argparse.Namespace) -> int:
                 raise RelayError("Локальный файл изменился во время загрузки; финализация запрещена.")  # noqa: F405
 
         remaining = _transfer_remaining(started, total_timeout)
+        # После отправки finish потеря любого из двух ответов (SSH или daemon)
+        # не позволяет судить, было ли уже выполнено переименование.
+        finish_pending = True
         finish = _transfer_request(
             session,
             "upload",
+            final_upload=True,
             idle_timeout=idle_timeout,
             remaining=remaining,
             expected_upload_connection=connection,
@@ -863,8 +891,10 @@ def upload_cmd(args: argparse.Namespace) -> int:
             overwrite=bool(args.overwrite),
             create_dirs=bool(args.create_dirs),
         )
-        if int(finish.get("bytes_uploaded", -1)) != total_size:
-            raise RelayError("Daemon не подтвердил финальный размер загруженного файла.")  # noqa: F405
+        if (type(finish.get("bytes_uploaded")) is not int or finish["bytes_uploaded"] != total_size
+                or (current_daemon and finish.get("upload_connection") != connection)):
+            raise RelayError("Daemon не подтвердил итоговый размер файла или исходное SSH-соединение.")  # noqa: F405
+        finish_pending = False
         reporter.maybe_print(total_size, total_size, force=True)
         print(f"Загружено: {format_bytes(total_size)}")  # noqa: F405
         print(f"Локальный файл: {source}")
@@ -872,12 +902,14 @@ def upload_cmd(args: argparse.Namespace) -> int:
         return 0
     except (RelayError, OSError) as exc:  # noqa: F405
         print(f"Ошибка relay: {exc}", file=sys.stderr)
-        if remote_partial:
-            print(
-                f"Частичный удалённый файл может быть сохранён: {remote_partial}. "
-                "Перед повтором сначала выполните новый probe обычным upload и сравните показанный размер.",
-                file=sys.stderr,
-            )
+        if finish_pending and not isinstance(exc, _UploadRejected):
+            print("Результат финальной записи неизвестен. Замена файла могла состояться "
+                  "или ещё выполняется. Не повторяйте upload для проверки.", file=sys.stderr)
+        if remote_partial or finish_pending:
+            partial_name = remote_partial or ".ssh-relay.part"
+            print(f"Без записи проверьте назначение {args.remote_path} и частичный файл {partial_name}. "
+                  "Сравните размеры и SHA-256 с исходным файлом или его соответствующей частью.",
+                  file=sys.stderr)
         return 1
 
 

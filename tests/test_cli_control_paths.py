@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import ssh_relay
@@ -43,6 +45,45 @@ class CliControlPathTests(unittest.TestCase):
             "log_size": 16,
             "log_age": 1,
         }
+
+    def test_finish_requires_complete_daemon_reply(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "empty"
+            source.touch()
+            args = self.parser.parse_args(["upload", "--windows", str(source), "dest"])
+            probe = {"ok": True, "backend": "exec-stream", "upload_connection": "a",
+                     "partial_path": ".dest.ssh-relay.part"}
+            for reply in (core.DaemonUnavailableError("timeout"),
+                          {"ok": True, "upload_connection": "a"},
+                          {"ok": True, "upload_connection": "b", "bytes_uploaded": 0}):
+                with self.subTest(reply=reply), patch.object(ssh_relay, "read_session", return_value=self.session), \
+                        patch.object(ssh_relay, "request_daemon", side_effect=[probe, probe, reply]) as send, \
+                        contextlib.redirect_stderr(io.StringIO()) as errors, contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(1, ssh_relay.upload_cmd(args))
+                    self.assertEqual(send.call_count, 3)
+                    self.assertIn("Результат финальной записи неизвестен", errors.getvalue())
+                    self.assertNotIn("обычным upload", errors.getvalue())
+
+    def test_prefix_hash_stops_at_total_deadline(self):
+        size = ssh_relay.relay_transfers.TRANSFER_CHUNK_SIZE
+        elapsed = 0.0
+        reads = []
+
+        def read(length):
+            nonlocal elapsed
+            reads.append(elapsed)
+            elapsed += 0.4
+            return b"x" * length
+
+        with patch.object(ssh_relay.time, "monotonic", side_effect=lambda: elapsed), \
+                patch.object(Path, "open") as opened:
+            opened.return_value.__enter__.return_value.read.side_effect = read
+            with self.assertRaisesRegex(core.RelayError, "общий аварийный предел"):
+                ssh_relay._prefix_hash(Path("partial"), 6 * size, deadline=1.0)
+            self.assertEqual(reads, [0.0, 0.4, 0.8])
+            with self.assertRaises(core.RelayError):
+                ssh_relay._prefix_hash(Path("partial"), 0, deadline=1.0)
+            opened.assert_called_once()
 
     def test_argument_and_transfer_helpers(self) -> None:
         self.assertEqual(1.5, ssh_relay.parse_positive_float_seconds("1.5"))

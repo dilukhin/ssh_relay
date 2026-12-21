@@ -6,10 +6,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -303,10 +305,12 @@ class RealSFTPIntegrationTests(unittest.TestCase):
         self.assertEqual(0, replaced.returncode, replaced.stdout + replaced.stderr)
         self.assertEqual(b"remote-new", target.read_bytes())
 
-    def configure_windows_transfer(self, *, interrupt=False, corrupt=False):
+    def configure_windows_transfer(self, *, interrupt=False, corrupt=False, finish_fault=None):
         self.stop_daemon()
         self.server.sftp_root = None
-        command = transfers._windows_command()
+        self.finish_done = threading.Event()
+        self.finish_codes = []
+        command = transfers._WINDOWS_COMMAND
         self.assertLess(len(command), 8192)
         # На Linux запускаем тот же код Python для относительных путей внутри стенда.
         script = command.split('"')[1].replace("sys.platform == 'win32' or sys.exit(17); ", "")
@@ -320,8 +324,21 @@ class RealSFTPIntegrationTests(unittest.TestCase):
                     channel.send_exit_status(1)
                     return
                 header = json.loads(data.split(b"\n", 1)[0])
-                result = subprocess.run([sys.executable, "-I", "-S", "-c", script],
+                program = script
+                if header["phase"] == "finish" and finish_fault == "slow":
+                    # Задержка внутри хеширования уже после запуска часов помощника.
+                    program = ("import hashlib,time; original=hashlib.sha256; "
+                               "hashlib.sha256=lambda: (time.sleep(2),original())[1]; " + script)
+                if header["phase"] == "finish" and finish_fault == "checksum":
+                    header["sha256"] = "0" * 64
+                    data = json.dumps(header).encode("ascii") + b"\n"
+                result = subprocess.run([sys.executable, "-I", "-S", "-c", program],
                                         input=data, timeout=8, capture_output=True, cwd=self.remote_root)
+                if header["phase"] == "finish":
+                    self.finish_codes.append(result.returncode)
+                    self.finish_done.set()
+                    if finish_fault in ("lost", "slow"):
+                        return
                 output = result.stdout
                 if header["phase"] == "chunk" and not result.returncode:
                     if interrupt:
@@ -345,6 +362,81 @@ class RealSFTPIntegrationTests(unittest.TestCase):
         if not code:
             self.assertIn("exec-stream", result.stdout)
         return result
+
+    def test_windows_finish_timeout_and_lost_confirmation(self):
+        source = self.local_root / "data"
+        source.write_bytes(b"new")
+        remote = self.remote_root / "dest"
+        partial = transfers.local_partial_path(remote)
+        for fault in ("lost", "slow"):
+            with self.subTest(fault=fault):
+                self.configure_windows_transfer(finish_fault=fault)
+                remote.write_bytes(b"old")
+                result = self.windows_cli("upload", source, "dest", "--overwrite", "--idle-timeout", "1", code=1)
+                self.assertTrue(self.finish_done.wait(6), result.stderr)
+                self.assertEqual(self.finish_codes, [19 if fault == "slow" else 0])
+                self.assertIn("Результат финальной записи неизвестен", result.stderr)
+                self.assertIn("Без записи", result.stderr)
+                self.assertIn("SHA-256", result.stderr)
+                self.assertIn(partial.name, result.stderr)
+                for misleading in ("Передача остановлена", "обычным upload", "py.exe"):
+                    self.assertNotIn(misleading, result.stderr)
+                if fault == "lost":
+                    self.assertIn("без кода завершения", result.stderr)
+                    self.assertEqual(remote.read_bytes(), b"new")
+                    self.assertFalse(partial.exists())
+                else:
+                    self.assertEqual(remote.read_bytes(), b"old")
+                    self.assertEqual(partial.read_bytes(), b"new")
+
+    def test_windows_finish_explicit_rejection(self):
+        self.configure_windows_transfer(finish_fault="checksum")
+        source = self.local_root / "data"
+        source.write_bytes(b"new")
+        remote = self.remote_root / "dest"
+        remote.write_bytes(b"old")
+        result = self.windows_cli("upload", source, "dest", "--overwrite", code=1)
+        self.assertIn("Не совпадает SHA-256", result.stderr)
+        self.assertNotIn("неизвестен", result.stderr)
+        self.assertEqual(remote.read_bytes(), b"old")
+        self.assertEqual(transfers.local_partial_path(remote).read_bytes(), b"new")
+
+    def test_windows_helper_is_fixed_before_first_request(self):
+        # Меняем отдельную копию пакета только после регистрации daemon.
+        package = self.root / "package"
+        (package / "tests").mkdir(parents=True)
+        for module in ROOT.glob("ssh_relay*.py"):
+            shutil.copyfile(module, package / module.name)
+        runner = package / "tests" / DAEMON_RUNNER.name
+        shutil.copyfile(DAEMON_RUNNER, runner)
+        with patch(__name__ + ".DAEMON_RUNNER", runner):
+            self.configure_windows_transfer()
+        helper = package / "ssh_relay_windows_transfer.py"
+        helper.write_text("# другая сборка", encoding="utf-8")
+        source = self.local_root / "data"
+        source.write_bytes(b"binary")
+        self.windows_cli("upload", source, "dest")
+        helper.unlink()
+        self.windows_cli("download", "dest", self.local_root / "copy")
+        self.assertEqual(set(self.server.commands), {transfers._WINDOWS_COMMAND})
+
+    def test_windows_full_partial_reports_zero_speed(self):
+        self.configure_windows_transfer()
+        source = self.local_root / "data"
+        target = self.local_root / "copy"
+        data = self.payload()
+        source.write_bytes(data)
+        for path in (self.remote_root / "dest", target):
+            transfers.local_partial_path(path).write_bytes(data)
+        for args in (("upload", source, "dest"), ("download", "dest", target)):
+            result = self.windows_cli(*args, "--resume")
+            progress = [line for line in result.stdout.splitlines() if "speed=" in line]
+            self.assertTrue(progress)
+            for line in progress:
+                self.assertIn("percent=100.0", line)
+                self.assertIn("speed=0.0B/s", line)
+        self.assertEqual(target.read_bytes(), data)
+        self.assertEqual(len(self.server.commands), 5)  # Без запросов блоков.
 
     def test_windows_exec_stream_direct(self):
         self.configure_windows_transfer()

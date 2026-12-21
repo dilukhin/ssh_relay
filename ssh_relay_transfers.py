@@ -118,9 +118,11 @@ def percent(transferred_bytes: int, total_bytes: int) -> float:
     return max(0.0, min(100.0, transferred_bytes * 100.0 / total_bytes))
 
 
-def progress_snapshot(transferred_bytes: int, total_bytes: int, elapsed: float) -> dict[str, float | int]:
+def progress_snapshot(transferred_bytes: int, total_bytes: int, elapsed: float,
+                      *, initial_offset: int = 0) -> dict[str, float | int]:
     safe_elapsed = max(0.0, elapsed)
-    speed = transferred_bytes / safe_elapsed if safe_elapsed > 0 else 0.0
+    new_bytes = max(0, transferred_bytes - initial_offset)
+    speed = new_bytes / safe_elapsed if safe_elapsed > 0 else 0.0
     return {
         "transferred_bytes": transferred_bytes,
         "total_bytes": total_bytes,
@@ -144,7 +146,9 @@ def format_progress(snapshot: dict[str, float | int]) -> str:
 class ProgressPrinter:
     """Редко печатает прогресс; финальное состояние можно форсировать."""
 
-    def __init__(self, *, started: float | None = None, interval: float = PROGRESS_INTERVAL) -> None:
+    def __init__(self, *, started: float | None = None, interval: float = PROGRESS_INTERVAL,
+                 initial_offset: int = 0) -> None:
+        self.initial_offset = initial_offset
         self.started = time.monotonic() if started is None else started
         self.interval = interval
         self._last_print = self.started - interval
@@ -156,7 +160,9 @@ class ProgressPrinter:
             return False
         if not force and now - self._last_print < self.interval:
             return False
-        print(format_progress(progress_snapshot(transferred_bytes, total_bytes, now - self.started)), flush=True)
+        snapshot = progress_snapshot(transferred_bytes, total_bytes, now - self.started,
+                                     initial_offset=self.initial_offset)
+        print(format_progress(snapshot), flush=True)
         self._last_print = now
         self._last_transferred = transferred_bytes
         return True
@@ -192,18 +198,19 @@ def _set_sftp_timeout(sftp: Any, timeout_seconds: float) -> None:
 def _timed_call(meta: dict[str, Any], fallback_timeout: float, operation: Callable[[], Any]) -> Any:
     core = _require_core()
     timeout_seconds, reason = _effective_timeout(meta, fallback_timeout)
+    if meta.get("phase") == "finish" and meta.get("kind") == "upload":
+        message = f"Истекло время ожидания подтверждения финальной записи ({timeout_seconds:g} с)."
+    elif reason == "отсутствие прогресса":
+        message = f"Передача остановлена: нет прогресса в течение {timeout_seconds:g} с."
+    else:
+        message = f"Передача остановлена: превышен общий предел времени ({timeout_seconds:g} с осталось)."
     started = time.monotonic()
     try:
         result = operation()
     except (socket.timeout, TimeoutError) as exc:
-        if reason == "отсутствие прогресса":
-            raise core.RelayError(f"Передача остановлена: нет прогресса в течение {timeout_seconds:g} с.") from exc
-        raise core.RelayError(f"Передача остановлена: превышен общий предел времени ({timeout_seconds:g} с осталось).") from exc
-    elapsed = time.monotonic() - started
-    if elapsed > timeout_seconds:
-        if reason == "отсутствие прогресса":
-            raise core.RelayError(f"Передача остановлена: нет прогресса в течение {timeout_seconds:g} с.")
-        raise core.RelayError(f"Передача остановлена: превышен общий предел времени ({timeout_seconds:g} с осталось).")
+        raise core.RelayError(message) from exc
+    if time.monotonic() - started > timeout_seconds:
+        raise core.RelayError(message)
     return result
 
 
@@ -421,7 +428,7 @@ def _stream_response(channel, limit, deadline):
     return data, code
 
 
-def _windows_command() -> str:
+def _build_windows_command() -> str:
     # Только код из установленного пакета. В команду не попадают поля запроса.
     source = Path(__file__).with_name("ssh_relay_windows_transfer.py").read_bytes()
     payload = base64.b64encode(zlib.compress(source)).decode("ascii")
@@ -430,27 +437,51 @@ def _windows_command() -> str:
             f"exec(zlib.decompress(base64.b64decode('{payload}')))\"")
 
 
+# Загружаем вместе с модулем, до первого запроса. Обновление файлов пакета
+# после запуска не должно менять код, который отправляет работающий daemon.
+try:
+    _WINDOWS_COMMAND = _build_windows_command()
+except OSError:
+    # Повреждение комплекта Windows не должно мешать status и stop.
+    _WINDOWS_COMMAND = None
+
+
+class _WindowsFinishRejected(Exception):
+    """Получен явный отказ до попытки публикации."""
+
+
 def _windows_request(client, deadline, path, meta, limit, *, content=b"", **options):
     core = _require_core()
+    if _WINDOWS_COMMAND is None:
+        raise core.RelayError("Помощник Windows недоступен. Восстановите пакет и перезапустите daemon.")
     if len(path.encode("utf-8")) > 4096:
         raise core.RelayError("Слишком длинный путь Windows.")
     request = {key: meta.get(key) for key in ("kind", "phase", "expected_size", "expected_mtime",
                                                "total_size", "sha256", "discard_partial", "resume")}
     request.update(path=path, offset=meta.get("offset", 0), length=len(content), **options)
-    header = json.dumps(request, ensure_ascii=True).encode("ascii") + b"\n"
     with _transfer_channel(client, deadline) as channel:
-        channel.exec_command(_windows_command())
+        channel.exec_command(_WINDOWS_COMMAND)
+        # Часы разных машин несопоставимы. Передаём оставшееся время после открытия канала.
+        request["timeout"] = deadline - time.monotonic()
+        if request["timeout"] <= 0:
+            raise TimeoutError
+        header = json.dumps(request, ensure_ascii=True).encode("ascii") + b"\n"
         channel.sendall(header + content)
         channel.shutdown_write()
         data, code = _stream_response(channel, limit, deadline)
     if code != 0:
+        if code == -1:
+            raise core.RelayError("Канал SSH закрыт без кода завершения помощника Windows.")
         reason = {11: "Недопустимый путь Windows, тип файла или ссылка.",
                   12: "Файл назначения или частичный файл уже существует.",
                   13: "Изменился исходный или частичный файл либо блок пришёл не полностью.",
                   14: "Не совпадает SHA-256 файла или его начала.",
                   15: "Исходный файл не найден.",
                   16: "Размер удалённого файла превышает лимит --download-max-size.",
-                  18: "Ошибка доступа или ввода-вывода на Windows. Проверьте состояние файла."}
+                  18: "Ошибка доступа или ввода-вывода на Windows. Проверьте состояние файла.",
+                  19: "Истекло время проверки файла на Windows."}
+        if meta["phase"] == "finish" and code in (11, 12, 13, 14, 19):
+            raise _WindowsFinishRejected(reason[code])
         raise core.RelayError(reason.get(code, f"Windows не подтвердила операцию (код {code}). "
                                          "Проверьте доступность py.exe -3 и Python 3.12+ через SSH."))
     return data
@@ -826,6 +857,8 @@ def upload_file_content(
                 raise core.RelayError("SFTP не подтвердил операцию. Проверьте состояние файла.") from exc
         try:
             result = _exec_upload(client, remote_path, meta, content, overwrite, create_dirs, deadline)
+        except _WindowsFinishRejected as exc:
+            return {"ok": False, "upload_rejected": True, "protocol_error": str(exc)}
         except TimeoutError:
             raise
         except Exception as exc:

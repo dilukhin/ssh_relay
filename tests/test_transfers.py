@@ -1,5 +1,6 @@
 import base64
 import errno
+import hashlib
 import io
 import posixpath
 import stat
@@ -221,6 +222,32 @@ class TransferTests(unittest.TestCase):
         line = transfers.format_progress(snapshot)
         for field in ("transferred_bytes=200", "total_bytes=1000", "percent=20.0", "elapsed=2.0s", "speed=100.0B/s"):
             self.assertIn(field, line)
+
+    def test_windows_expiry_after_hash_prevents_rename(self):
+        import ssh_relay_windows_transfer as helper
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "result"
+            partial = transfers.local_partial_path(target)
+            target.write_bytes(b"old")
+            partial.write_bytes(b"new")
+            req = dict(phase="finish", offset=3, total_size=3, overwrite=True,
+                       sha256=hashlib.sha256(b"new").hexdigest())
+            with patch.object(helper.time, "monotonic", return_value=0) as clock:
+                def slow_sync(fd):
+                    clock.return_value = 2
+                with patch.object(helper.os, "fsync", side_effect=slow_sync), self.assertRaises(SystemExit) as error:
+                    helper.upload(target, req, b"", deadline=1)
+            self.assertEqual(error.exception.code, 19)
+            self.assertEqual(target.read_bytes(), b"old")
+            self.assertEqual(partial.read_bytes(), b"new")
+
+    def test_resume_progress_counts_only_new_bytes(self):
+        reporter = transfers.ProgressPrinter(started=10, initial_offset=600)
+        with patch.object(transfers.time, "monotonic", return_value=12), patch("builtins.print") as output:
+            reporter.maybe_print(800, 1000)
+        line = output.call_args.args[0]
+        self.assertIn("percent=80.0", line)
+        self.assertIn("speed=100.0B/s", line)
 
     def test_legacy_requests_are_delegated(self):
         client = FakeClient(FakeSFTP())
