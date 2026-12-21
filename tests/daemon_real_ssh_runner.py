@@ -10,6 +10,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+# В отдельном тестовом процессе только помощник читается из временной копии.
+# Перенаправление должно действовать ещё до косвенного импорта transfers.
+if helper_copy := os.environ.get("SSH_RELAY_TEST_WINDOWS_HELPER"):
+    helper = Path(__file__).resolve().parents[1] / "ssh_relay_windows_transfer.py"
+    original_read = Path.read_bytes
+
+    def read_bytes(path):
+        return original_read(Path(helper_copy) if path == helper else path)
+
+    Path.read_bytes = read_bytes
+
 import ssh_relay_core as core
 
 
