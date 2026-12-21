@@ -1,0 +1,91 @@
+name: Проверка разделения ролей relay
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/relay-isolation.yml'
+      - 'tests/ci/relay_*'
+      - 'tests/ci/RelayFileTrial.cs'
+      - 'tests/test_session_client_change.py'
+permissions:
+  contents: read
+
+jobs:
+  roles:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: dilukhin/opencode_permissions
+          ref: 00c4314e745b448b480e3038fd45e5364e4d00d4
+          path: _trial/policy
+          persist-credentials: false
+          sparse-checkout: tests/opencode_2_0_23/approval_owner.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@v4
+        with:
+          repository: dilukhin/agent-safe
+          ref: 032cd02856c6ac076853042b785904b95a72adaf
+          path: _trial/safe
+          persist-credentials: false
+          sparse-checkout: src
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@v4
+        with:
+          repository: dilukhin/agent-toolchain
+          ref: de31ba73d253c91965528de6a9839a32bc9e3da6
+          path: _trial/tools
+          persist-credentials: false
+          sparse-checkout: tests/structured_trial/witness.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@v4
+        with:
+          repository: dilukhin/ssh_relay
+          ref: 185a1f8c7bfe8c400a7159e830862b31f994e3c9
+          path: _trial/jobs
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: dilukhin/ssh_relay
+          ref: 857404669c9ba4ddc7e19c8686ea575b85587123
+          path: _trial/inspect
+          persist-credentials: false
+      - name: Проверить испытательные контракты №52 и №58 без SSH и sudo
+        shell: bash
+        run: |
+          unset SSH_RELAY_SUDO_JOB_E2E
+          export PYTHONPATH="$PWD/_trial/policy/tests/opencode_2_0_23:$PWD/_trial/safe/src"
+          /usr/bin/python3 _trial/jobs/tests/ci/owner_job_acceptance.py
+          /usr/bin/python3 _trial/inspect/tests/ci/inspect_owner_contract.py
+      - name: Однократность, подмена экземпляра и клиента, сбой журнала
+        run: |
+          export PYTHONPATH="$PWD:$PWD/_trial/policy/tests/opencode_2_0_23"
+          /usr/bin/python3 tests/ci/relay_admission.py -v
+          /usr/bin/python3 tests/ci/relay_roles.py local
+      - name: Разные UID и общий UID без обязательного разделения
+        shell: bash
+        run: |
+          for mode in separate shared; do
+            echo "Режим $mode"
+            sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+              PYTHONPATH="$PWD:$PWD/_trial/policy/tests/opencode_2_0_23" \
+              /usr/bin/python3 -B tests/ci/relay_roles.py "$mode"
+          done
+
+  files:
+    runs-on: windows-2022
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Проверить права на три пустых файла и удаление временных служб
+        env:
+          PYTHONUTF8: '1'
+        run: python tests/ci/relay_windows.py
