@@ -402,16 +402,11 @@ class RealSFTPIntegrationTests(unittest.TestCase):
         self.assertEqual(transfers.local_partial_path(remote).read_bytes(), b"new")
 
     def test_windows_helper_is_fixed_before_first_request(self):
-        # Меняем отдельную копию пакета только после регистрации daemon.
-        package = self.root / "package"
-        (package / "tests").mkdir(parents=True)
-        for module in ROOT.glob("ssh_relay*.py"):
-            shutil.copyfile(module, package / module.name)
-        runner = package / "tests" / DAEMON_RUNNER.name
-        shutil.copyfile(DAEMON_RUNNER, runner)
-        with patch(__name__ + ".DAEMON_RUNNER", runner):
-            self.configure_windows_transfer()
-        helper = package / "ssh_relay_windows_transfer.py"
+        helper = self.root / "ssh_relay_windows_transfer.py"
+        shutil.copyfile(ROOT / helper.name, helper)
+        self.overrides["SSH_RELAY_TEST_WINDOWS_HELPER"] = str(helper)
+        self.configure_windows_transfer()
+        # Меняем временную копию после регистрации daemon, до первого запроса.
         helper.write_text("# другая сборка", encoding="utf-8")
         source = self.local_root / "data"
         source.write_bytes(b"binary")
