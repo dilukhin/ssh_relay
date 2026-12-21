@@ -85,7 +85,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Проверить права на три пустых файла и удаление временных служб
+      - name: Проверить права на четыре пустых файла и удаление временных служб
         env:
           PYTHONUTF8: '1'
         run: python tests/ci/relay_windows.py

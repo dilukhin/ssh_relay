@@ -1,4 +1,4 @@
-"""Две временные роли и три пустых файла в GitHub Actions. Только Windows Server 2022."""
+"""Две временные роли и четыре пустых файла в GitHub Actions. Только Windows Server 2022."""
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -75,19 +75,20 @@ def trial(shared):
                     value = report.read_text(encoding="ascii")
                 except PermissionError:
                     value = ""
-                if re.fullmatch(r"(shared|virtual)( [+-]{3}){3}", value):
+                if re.fullmatch(r"(shared|virtual)( [+-]{3}){4}", value):
                     break
                 time.sleep(0.1)
             else:
                 raise RuntimeError("Нет результата службы")
-            role, control, protected, created = value.split()
+            role, control, protected, created, explicit = value.split()
             check(role == ("shared" if shared else "virtual"))
-            print(role, "relay" if name == relay else "launcher", control, protected, created)
+            print(role, "relay" if name == relay else "launcher", control, protected, created, explicit, flush=True)
             check(control[:2] == "++")
             if name == relay:
                 check(protected[:2] == created[:2] == "++")
+                check(explicit == "++-")
             else:
-                check(protected == "---")
+                check(protected == explicit == "---")
                 if not shared:
                     check(created == "---")
                 print("created_file_isolated", created == "---", flush=True)

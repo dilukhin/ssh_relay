@@ -39,7 +39,7 @@ class ClientChangeTests(unittest.TestCase):
                         SSH_RELAY_SOURCE_SHA=OLD, PYTHONIOENCODING="utf-8")
         self.process = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), "--fixture"],
-            cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+            cwd=ROOT, env=self.env, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(self.cleanup_process)
         path = self.root / "ssh_relay" / "sessions" / "ci-session.json"
@@ -61,7 +61,7 @@ class ClientChangeTests(unittest.TestCase):
     def cli(self, build, *args):
         return subprocess.run(
             [sys.executable, str(ROOT / "ssh_relay.py"), *args, "--name", "ci-session"],
-            cwd=self.root, env=dict(self.env, SSH_RELAY_SOURCE_SHA=build),
+            cwd=ROOT, env=dict(self.env, SSH_RELAY_SOURCE_SHA=build),
             stdin=subprocess.DEVNULL, capture_output=True, timeout=12)
 
     def preflight(self, build, code):
