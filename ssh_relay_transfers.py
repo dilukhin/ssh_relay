@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Длительные SFTP-передачи поверх существующих action relay.
+"""Длительные передачи через SFTP и SSH exec поверх существующих action relay.
 
 Новый CLI передаёт/получает файл небольшими подтверждаемыми чанками. Старые
 клиенты продолжают использовать прежние функции core: install() сохраняет их
@@ -20,6 +20,7 @@ import socket
 import stat
 import sys
 import threading
+import zlib
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -420,35 +421,78 @@ def _stream_response(channel, limit, deadline):
     return data, code
 
 
+def _windows_command() -> str:
+    # Только код из установленного пакета. В команду не попадают поля запроса.
+    source = Path(__file__).with_name("ssh_relay_windows_transfer.py").read_bytes()
+    payload = base64.b64encode(zlib.compress(source)).decode("ascii")
+    return ('py.exe -3 -I -S -c "import base64,zlib,sys; '
+            "sys.platform == 'win32' or sys.exit(17); "
+            f"exec(zlib.decompress(base64.b64decode('{payload}')))\"")
+
+
+def _windows_request(client, deadline, path, meta, limit, *, content=b"", **options):
+    core = _require_core()
+    if len(path.encode("utf-8")) > 4096:
+        raise core.RelayError("Слишком длинный путь Windows.")
+    request = {key: meta.get(key) for key in ("kind", "phase", "expected_size", "expected_mtime",
+                                               "total_size", "sha256", "discard_partial", "resume")}
+    request.update(path=path, offset=meta.get("offset", 0), length=len(content), **options)
+    header = json.dumps(request, ensure_ascii=True).encode("ascii") + b"\n"
+    with _transfer_channel(client, deadline) as channel:
+        channel.exec_command(_windows_command())
+        channel.sendall(header + content)
+        channel.shutdown_write()
+        data, code = _stream_response(channel, limit, deadline)
+    if code != 0:
+        reason = {11: "Недопустимый путь Windows, тип файла или ссылка.",
+                  12: "Файл назначения или частичный файл уже существует.",
+                  13: "Изменился исходный или частичный файл либо блок пришёл не полностью.",
+                  14: "Не совпадает SHA-256 файла или его начала.",
+                  15: "Исходный файл не найден.",
+                  16: "Размер удалённого файла превышает лимит --download-max-size.",
+                  18: "Ошибка доступа или ввода-вывода на Windows. Проверьте состояние файла."}
+        raise core.RelayError(reason.get(code, f"Windows не подтвердила операцию (код {code}). "
+                                         "Проверьте доступность py.exe -3 и Python 3.12+ через SSH."))
+    return data
+
+
 def _exec_file_request(client: Any, path: str, meta: dict[str, Any], max_size: int,
                        deadline: float) -> dict[str, Any]:
     core = _require_core()
     probe = meta["phase"] == "probe"
+    windows = meta.get("windows") is True
     if probe:
-        command = _exec_file_command()
-        limit = 96
+        offset = meta.get("offset", 0)
+        if windows and (type(offset) is not int or not 0 <= offset <= max_size):
+            raise core.RelayError("Недопустимый размер проверяемой части файла.")
+        limit = 128 if windows else 96
     else:
         size, mtime, offset = (meta.get(k) for k in ("expected_size", "expected_mtime", "offset"))
         if (any(type(n) is not int for n in (size, mtime, offset))
-                or not 0 <= offset < size <= max_size or offset % TRANSFER_CHUNK_SIZE):
+                or not 0 <= offset < size <= max_size or (not windows and offset % TRANSFER_CHUNK_SIZE)):
             raise core.RelayError("Некорректные параметры блока exec-stream.")
         limit = min(TRANSFER_CHUNK_SIZE, size - offset)
-        command = _exec_file_command(size, mtime, offset)
-
-    with _transfer_channel(client, deadline) as channel:
-        channel.exec_command(command)
-        channel.sendall(path.encode("utf-8"))
-        channel.shutdown_write()
-        data, code = _stream_response(channel, limit, deadline)
-        if code != 0:
-            raise core.RelayError(f"exec-stream: чтение не подтверждено, код завершения {code}.")
+    if windows:
+        data = _windows_request(client, deadline, path, meta, limit, limit_bytes=max_size)
+    else:
+        command = _exec_file_command() if probe else _exec_file_command(size, mtime, offset)
+        with _transfer_channel(client, deadline) as channel:
+            channel.exec_command(command)
+            channel.sendall(path.encode("utf-8"))
+            channel.shutdown_write()
+            data, code = _stream_response(channel, limit, deadline)
+            if code != 0:
+                raise core.RelayError(f"exec-stream: чтение не подтверждено, код завершения {code}.")
 
     result = {"ok": True, "backend": "exec-stream", "local_path": meta["local_path"], "remote_path": path}
     if probe:
-        match = re.fullmatch(rb"([0-9]+) (-?[0-9]+)\n", data)
+        pattern = rb"([0-9]+) (-?[0-9]+) ([a-f0-9]{64})\n" if windows else rb"([0-9]+) (-?[0-9]+)\n"
+        match = re.fullmatch(pattern, data)
         if not match:
             raise core.RelayError("exec-stream: сервер не подтвердил размер и время изменения файла.")
-        size, mtime = map(int, match.groups())
+        size, mtime = map(int, match.groups()[:2])
+        if windows:
+            result["sha256"] = match[3].decode("ascii")
         if size > max_size:
             raise core.RelayError("Размер удалённого файла превышает лимит --download-max-size.")
     else:
@@ -654,25 +698,33 @@ def _exec_upload(client, path, meta, content, overwrite, create_dirs, deadline):
             raise core.RelayError("Некорректный размер блока отправки.")
     elif content:
         raise core.RelayError("Данные допускаются только при записи блока.")
-    if phase == "finish":
+    windows = meta.get("windows") is True
+    resume = windows and phase == "begin" and meta.get("resume") is True
+    if phase == "finish" or resume:
         checksum = meta.get("sha256")
         if not isinstance(checksum, str) or not re.fullmatch("[0-9a-f]{64}", checksum):
-            raise core.RelayError("Для завершения отправки нужен SHA-256.")
-        content = checksum.encode("ascii")
+            raise core.RelayError("Для проверки файла нужен SHA-256.")
+        if not windows:
+            content = checksum.encode("ascii")
 
-    raw = path.encode("utf-8")
-    if len(raw) > 4096 or posixpath.basename(path) in ("", ".", ".."):
-        raise core.RelayError("Недопустимый путь назначения.")
-    command = _upload_command(phase, len(raw), offset, total, overwrite, create_dirs, meta.get("discard_partial"))
-    with _transfer_channel(client, deadline) as channel:
-        channel.exec_command(command)
-        channel.sendall(raw + content)
-        channel.shutdown_write()
-        data, code = _stream_response(channel, 96, deadline)
-        if code != 0:
-            reason = {11: "Недопустимый тип файла или ссылка.", 12: "Файл уже существует.",
-                      13: "Размер частичного файла изменился.", 14: "Не совпадает SHA-256."}
-            raise core.RelayError(reason.get(code, f"Запись не подтверждена, код завершения {code}."))
+    if windows:
+        data = _windows_request(client, deadline, path, meta, 96, content=content,
+                                overwrite=overwrite, create_dirs=create_dirs)
+        path = path.replace("\\", "/")
+    else:
+        raw = path.encode("utf-8")
+        if len(raw) > 4096 or posixpath.basename(path) in ("", ".", ".."):
+            raise core.RelayError("Недопустимый путь назначения.")
+        command = _upload_command(phase, len(raw), offset, total, overwrite, create_dirs, meta.get("discard_partial"))
+        with _transfer_channel(client, deadline) as channel:
+            channel.exec_command(command)
+            channel.sendall(raw + content)
+            channel.shutdown_write()
+            data, code = _stream_response(channel, 96, deadline)
+            if code != 0:
+                reason = {11: "Недопустимый тип файла или ссылка.", 12: "Файл уже существует.",
+                          13: "Размер частичного файла изменился.", 14: "Не совпадает SHA-256."}
+                raise core.RelayError(reason.get(code, f"Запись не подтверждена, код завершения {code}."))
 
     result = dict(ok=True, backend="exec-stream", local_path=meta["local_path"], remote_path=path,
                   total_bytes=total, partial_path=remote_partial_path(path))
@@ -685,7 +737,7 @@ def _exec_upload(client, path, meta, content, overwrite, create_dirs, deadline):
             raise core.RelayError("Каталог назначения отсутствует. Укажите --create-dirs.")
         return dict(result, target_exists=target == b"1", parent_exists=parent == b"1",
                     partial_size=None if part == b"-" else int(part))
-    expected = {"begin": 0, "chunk": offset + len(content), "finish": total}[phase]
+    expected = {"begin": offset if resume else 0, "chunk": offset + len(content), "finish": total}[phase]
     if data != f"{expected}\n".encode("ascii"):
         raise core.RelayError("Сервер не подтвердил размер после записи.")
     return dict(result, bytes_uploaded=expected)

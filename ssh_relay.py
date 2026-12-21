@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
-__version__ = "0.18.0"
+__version__ = "0.19.0"
 
 import argparse
 import base64
 import hashlib
 import json
 import os
+import stat
 import sys
 import time
 from pathlib import Path
@@ -425,6 +426,35 @@ def _transfer_request(
     return result
 
 
+def _transfer_backend(args, session):
+    backend = args.backend or ("exec-stream" if args.windows else "auto")
+    if args.resume and (not args.windows or backend != "exec-stream" or args.discard_partial):
+        raise RelayError("--resume требует --windows и exec-stream без --discard-partial.")
+    if args.windows and _version_tuple(session.get("version")) < (0, 19, 0):
+        raise RelayError("Для --windows нужен daemon 0.19.0 или новее. Обновите и перезапустите daemon.")
+    return backend
+
+
+def _partial_size(path: Path) -> int:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise RelayError("Частичный файл должен быть обычным файлом без ссылок.")
+    return info.st_size
+
+
+def _prefix_hash(path: Path, size: int):
+    checksum = hashlib.sha256()
+    with path.open("rb") as stream:
+        while size:
+            block = stream.read(min(size, relay_transfers.TRANSFER_CHUNK_SIZE))
+            if not block:
+                raise RelayError("Файл короче проверяемой части.")
+            checksum.update(block)
+            size -= len(block)
+    return checksum
+
+
 def _download_envelope(
     local_path: Path,
     *,
@@ -435,12 +465,14 @@ def _download_envelope(
     expected_size: int | None = None,
     expected_mtime: int | None = None,
     backend: str,
+    windows: bool = False,
 ) -> str:
     return relay_transfers.encode_transfer_path(
         str(local_path),
         kind="download",
         phase=phase,
         backend=backend,
+        windows=windows,
         idle_timeout=idle_timeout,
         remaining_timeout=remaining,
         offset=offset,
@@ -455,7 +487,7 @@ def download_cmd(args: argparse.Namespace) -> int:
         session_name = validate_session_name(args.name)  # noqa: F405
         session = read_session(session_name)  # noqa: F405
         _require_transfer_daemon(session)
-        backend = args.backend
+        backend = _transfer_backend(args, session)
         current_daemon = _version_tuple(session.get("version")) >= (0, 15, 0)
         if not current_daemon:
             if backend == "exec-stream":
@@ -477,6 +509,8 @@ def download_cmd(args: argparse.Namespace) -> int:
                 "Локальный каталог для сохранения не существует. Укажите --create-dirs или создайте его вручную."
             )
 
+        partial = relay_transfers.local_partial_path(target)
+        offset = _partial_size(partial) if args.resume else 0
         started = time.monotonic()
         remaining = _transfer_remaining(started, total_timeout)
         probe = _transfer_request(
@@ -487,8 +521,10 @@ def download_cmd(args: argparse.Namespace) -> int:
             remote_path=args.remote_path,
             local_path=_download_envelope(
                 target,
+                offset=offset,
                 phase="probe",
                 backend=backend,
+                windows=args.windows,
                 idle_timeout=idle_timeout,
                 remaining=remaining,
             ),
@@ -506,8 +542,11 @@ def download_cmd(args: argparse.Namespace) -> int:
         print(f"Способ скачивания: {backend}{reason}", flush=True)
         total_size = int(probe.get("total_bytes", 0))
         remote_mtime = int(probe.get("remote_mtime", 0) or 0)
-        partial = relay_transfers.local_partial_path(target)
-        if partial.exists():
+        windows_exec = args.windows and backend == "exec-stream"
+        if args.resume:
+            if offset > total_size or _prefix_hash(partial, offset).hexdigest() != probe.get("sha256"):
+                raise RelayError("SHA-256 частичного файла не совпадает с началом удалённого файла.")
+        elif partial.exists():
             partial_size = partial.stat().st_size
             if not args.discard_partial:
                 raise RelayError(  # noqa: F405
@@ -518,9 +557,12 @@ def download_cmd(args: argparse.Namespace) -> int:
             partial.unlink()
 
         reporter = relay_transfers.ProgressPrinter(started=started)
-        reporter.maybe_print(0, total_size, force=True)
-        offset = 0
-        with partial.open("xb") as output:
+        reporter.maybe_print(offset, total_size, force=True)
+        with partial.open("r+b" if args.resume else "xb") as output:
+            if args.resume:
+                if _partial_size(partial) != offset:
+                    raise RelayError("Частичный файл изменился перед докачкой.")
+                output.seek(offset)
             while offset < total_size:
                 remaining = _transfer_remaining(started, total_timeout)
                 response = _transfer_request(
@@ -534,6 +576,7 @@ def download_cmd(args: argparse.Namespace) -> int:
                         target,
                         phase="chunk",
                         backend=backend,
+                        windows=args.windows,
                         idle_timeout=idle_timeout,
                         remaining=remaining,
                         offset=offset,
@@ -574,8 +617,10 @@ def download_cmd(args: argparse.Namespace) -> int:
             expected_download_connection=download_connection,
             local_path=_download_envelope(
                 target,
+                offset=offset,
                 phase="probe",
                 backend=backend,
+                windows=args.windows,
                 idle_timeout=idle_timeout,
                 remaining=remaining,
             ),
@@ -590,6 +635,10 @@ def download_cmd(args: argparse.Namespace) -> int:
         if (backend == "exec-stream" or remote_mtime) and final_mtime != remote_mtime:
             raise RelayError("Удалённый файл изменился перед финальной заменой: изменилось время модификации.")  # noqa: F405
 
+        if windows_exec:
+            if _partial_size(partial) != total_size or _prefix_hash(partial, total_size).hexdigest() != final_probe.get("sha256"):
+                raise RelayError("Не совпадает SHA-256 скачанного файла. Назначение сохранено.")
+            _transfer_remaining(started, total_timeout)
         if target.exists() and not args.overwrite:
             raise RelayError("Локальный файл появился во время скачивания. Финальная замена не выполнена.")  # noqa: F405
         relay_transfers.publish_download(partial, target, overwrite=args.overwrite)
@@ -622,13 +671,17 @@ def _upload_envelope(
     offset: int = 0,
     discard_partial: bool = False,
     backend: str,
+    windows: bool = False,
+    resume: bool = False,
     sha256: str | None = None,
 ) -> str:
     return relay_transfers.encode_transfer_path(
         str(local_path),
         kind="upload",
         backend=backend,
+        windows=windows,
         sha256=sha256,
+        resume=resume,
         phase=phase,
         total_size=total_size,
         idle_timeout=idle_timeout,
@@ -644,7 +697,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
         session_name = validate_session_name(args.name)  # noqa: F405
         session = read_session(session_name)  # noqa: F405
         _require_transfer_daemon(session)
-        backend = args.backend
+        backend = _transfer_backend(args, session)
         current_daemon = _version_tuple(session.get("version")) >= (0, 17, 0)
         if not current_daemon:
             if backend == "exec-stream":
@@ -675,6 +728,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
                 source,
                 phase="probe",
                 backend=backend,
+                windows=args.windows,
                 total_size=total_size,
                 idle_timeout=idle_timeout,
                 remaining=remaining,
@@ -698,7 +752,13 @@ def upload_cmd(args: argparse.Namespace) -> int:
         partial_size = probe.get("partial_size")
         if probe.get("target_exists") and not args.overwrite:
             raise RelayError("Удалённый файл уже существует. Укажите --overwrite для перезаписи.")  # noqa: F405
-        if partial_size is not None and not args.discard_partial:
+        offset = 0
+        if args.resume:
+            if type(partial_size) is not int or not 0 <= partial_size <= total_size:
+                raise RelayError("Для докачки нужен частичный файл не длиннее исходного.")
+            offset = partial_size
+            checksum = _prefix_hash(source, offset)
+        elif partial_size is not None and not args.discard_partial:
             raise RelayError(  # noqa: F405
                 f"Найден частичный удалённый файл {remote_partial} размером {int(partial_size)} байт; "
                 f"локальный файл сейчас имеет размер {total_size} байт. Автоматическое resume не поддерживается. "
@@ -715,7 +775,11 @@ def upload_cmd(args: argparse.Namespace) -> int:
             local_path=_upload_envelope(
                 source,
                 backend=backend,
+                windows=args.windows,
                 phase="begin",
+                resume=args.resume,
+                offset=offset,
+                sha256=checksum.hexdigest() if args.resume else None,
                 total_size=total_size,
                 idle_timeout=idle_timeout,
                 remaining=remaining,
@@ -728,10 +792,11 @@ def upload_cmd(args: argparse.Namespace) -> int:
         )
         remote_partial = str(begin.get("partial_path") or remote_partial or "") or None
         reporter = relay_transfers.ProgressPrinter(started=started)
-        reporter.maybe_print(0, total_size, force=True)
-
-        offset = 0
+        if args.resume and begin.get("bytes_uploaded") != offset:
+            raise RelayError("Daemon не подтвердил смещение докачки.")
+        reporter.maybe_print(offset, total_size, force=True)
         with source.open("rb") as local_file:
+            local_file.seek(offset)
             initial = os.fstat(local_file.fileno())
             if initial.st_size != source_stat.st_size or initial.st_mtime_ns != source_stat.st_mtime_ns:
                 raise RelayError("Локальный файл изменился перед началом чтения; загрузка остановлена.")  # noqa: F405
@@ -752,6 +817,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
                     local_path=_upload_envelope(
                         source,
                         backend=backend,
+                        windows=args.windows,
                         phase="chunk",
                         total_size=total_size,
                         idle_timeout=idle_timeout,
@@ -784,6 +850,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
             local_path=_upload_envelope(
                 source,
                 backend=backend,
+                windows=args.windows,
                 phase="finish",
                 sha256=checksum.hexdigest() if checksum is not None else None,
                 total_size=total_size,
@@ -875,8 +942,13 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.choices["daemon"].set_defaults(handler=daemon)
 
     download_parser = subparsers.choices["download"]
+    for transfer_parser in (download_parser, subparsers.choices["upload"]):
+        transfer_parser.add_argument("--windows", action="store_true",
+                            help="Удалённая Windows с Python 3.12+. Без --backend используется exec-stream.")
+        transfer_parser.add_argument("--resume", action="store_true",
+                            help="Продолжить .ssh-relay.part после проверки SHA-256 (только --windows и exec-stream).")
     download_parser.add_argument(
-        "--backend", choices=("auto", "sftp", "exec-stream"), default="auto",
+        "--backend", choices=("auto", "sftp", "exec-stream"),
         help="Способ скачивания. auto выбирает exec-stream только при явном отказе подсистемы SFTP.",
     )
     download_parser.add_argument(
@@ -897,7 +969,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     upload_parser = subparsers.choices["upload"]
     upload_parser.add_argument(
-        "--backend", choices=("auto", "sftp", "exec-stream"), default="auto",
+        "--backend", choices=("auto", "sftp", "exec-stream"),
         help="Способ отправки. auto выбирает exec-stream только при явном отказе SFTP до записи.",
     )
     upload_parser.add_argument(

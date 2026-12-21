@@ -303,6 +303,120 @@ class RealSFTPIntegrationTests(unittest.TestCase):
         self.assertEqual(0, replaced.returncode, replaced.stdout + replaced.stderr)
         self.assertEqual(b"remote-new", target.read_bytes())
 
+    def configure_windows_transfer(self, *, interrupt=False, corrupt=False):
+        self.stop_daemon()
+        self.server.sftp_root = None
+        command = transfers._windows_command()
+        self.assertLess(len(command), 8192)
+        # На Linux запускаем тот же код Python для относительных путей внутри стенда.
+        script = command.split('"')[1].replace("sys.platform == 'win32' or sys.exit(17); ", "")
+
+        def serve(channel, requested):
+            try:
+                channel.settimeout(8)
+                with channel.makefile("rb") as stream:
+                    data = stream.read(transfers.TRANSFER_CHUNK_SIZE + 65536)
+                if requested != command:
+                    channel.send_exit_status(1)
+                    return
+                header = json.loads(data.split(b"\n", 1)[0])
+                result = subprocess.run([sys.executable, "-I", "-S", "-c", script],
+                                        input=data, timeout=8, capture_output=True, cwd=self.remote_root)
+                output = result.stdout
+                if header["phase"] == "chunk" and not result.returncode:
+                    if interrupt:
+                        channel.get_transport().close()
+                        return
+                    if corrupt and header["kind"] == "download" and output:
+                        output = bytes([output[0] ^ 1]) + output[1:]
+                channel.sendall(output)
+                channel.sendall_stderr(b"SECRET-STDERR")
+                channel.send_exit_status(result.returncode)
+            finally:
+                channel.close()
+
+        self.server.execute_command = serve
+        self.start_daemon()
+
+    def windows_cli(self, *args, code=0):
+        result = self.run_cli(*args, "--name", SESSION_NAME, "--windows")
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        self.assertNotIn("SECRET-STDERR", result.stdout + result.stderr)
+        if not code:
+            self.assertIn("exec-stream", result.stdout)
+        return result
+
+    def test_windows_exec_stream_direct(self):
+        self.configure_windows_transfer()
+        source = self.local_root / "data.bin"
+        target = self.local_root / "result"
+        name = "данные & %TEMP% $().bin"
+        path = "nested\\" + name
+        source.write_bytes(self.payload())
+        self.windows_cli("upload", source, path, "--create-dirs", "--backend", "auto")
+        self.windows_cli("download", path, target, "--backend", "auto")
+        self.assertEqual(source.read_bytes(), target.read_bytes())
+        self.assertNotIn(name, str(self.server.commands))
+        self.assertNotIn("ssh-relay-real-sftp-tail", str(self.server.commands))
+        source.write_bytes(b"")
+        self.windows_cli("upload", source, path, code=1)
+        self.assertEqual((self.remote_root / "nested" / name).read_bytes(), self.payload())
+        self.windows_cli("upload", source, path, "--overwrite")
+        self.windows_cli("download", path, target, "--overwrite")
+        self.assertEqual(target.read_bytes(), b"")
+
+    def test_windows_resume_checks_both_prefixes(self):
+        self.configure_windows_transfer()
+        source = self.local_root / "data"
+        source.write_bytes(self.payload())
+        target = self.local_root / "result"
+        remote = self.remote_root / "dest"
+        partial = transfers.local_partial_path(remote)
+        partial.write_bytes(b"bad")
+        self.windows_cli("upload", source, "dest", "--resume", code=1)
+        self.assertEqual(partial.read_bytes(), b"bad")
+        self.assertFalse(remote.exists())
+        partial.write_bytes(self.payload()[:123])
+        self.windows_cli("upload", source, "dest", "--resume")
+        self.assertEqual(remote.read_bytes(), self.payload())
+        local_part = transfers.local_partial_path(target)
+        local_part.write_bytes(b"bad")
+        self.windows_cli("download", "dest", target, "--resume", code=1)
+        self.assertEqual(local_part.read_bytes(), b"bad")
+        local_part.write_bytes(self.payload()[:123])
+        self.windows_cli("download", "dest", target, "--resume")
+        self.assertEqual(target.read_bytes(), self.payload())
+
+    def test_windows_interruption_and_corruption(self):
+        self.configure_windows_transfer(interrupt=True)
+        source = self.local_root / "data"
+        source.write_bytes(self.payload())
+        remote = self.remote_root / "dest"
+        remote.write_bytes(b"old")
+        self.windows_cli("upload", source, "dest", "--overwrite", code=1)
+        self.assertEqual(remote.read_bytes(), b"old")
+        self.assertEqual(transfers.local_partial_path(remote).stat().st_size, transfers.TRANSFER_CHUNK_SIZE)
+        self.configure_windows_transfer(corrupt=True)
+        self.windows_cli("upload", source, "dest", "--resume", "--overwrite")
+        self.assertEqual(remote.read_bytes(), self.payload())
+        target = self.local_root / "target"
+        target.write_bytes(b"keep")
+        failed = self.windows_cli("download", "dest", target, "--overwrite", code=1)
+        self.assertIn("SHA-256", failed.stderr)
+        self.assertEqual(target.read_bytes(), b"keep")
+
+    def test_windows_rejects_unsafe_paths(self):
+        self.configure_windows_transfer()
+        source = self.local_root / "data"
+        source.write_bytes(b"x")
+        for path in ("NUL.txt", "a:stream", "../escape", "//host/share/path", "C:foo", "a. "):
+            self.windows_cli("upload", source, path, code=1)
+        alias = self.remote_root / ".dest.ssh-relay.part"
+        os.link(source, alias)
+        self.windows_cli("upload", source, "dest", "--discard-partial", code=1)
+        self.assertTrue(alias.exists())
+        self.assertEqual(source.read_bytes(), b"x")
+
     def configure_upload(self, target, total, *, interrupt=False, corrupt=False):
         self.stop_daemon()
         self.server.sftp_root = None

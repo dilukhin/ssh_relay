@@ -4,7 +4,7 @@
 
 Пользователь вручную запускает `daemon` и проходит SSH-аутентификацию. После этого CLI-агент, в частности OpenCode, работает только через локальный relay: `exec`/`sudo-exec` для коротких команд, `job` для длительных удалённых процессов и `upload`/`download` для передачи файлов. Для длительных операций root с версии 0.12.0 доступен отдельный `sudo-job` с наблюдением через systemd. Прямой `ssh` агенту не нужен.
 
-Текущая версия: `0.18.0`.
+Текущая версия: `0.19.0`.
 
 Внутренняя структура:
 
@@ -64,7 +64,7 @@ ssh_relay MAJOR.MINOR.PATCH.<8hex>
 
 `job` управляет удалённым процессом. После подтверждённого старта такой процесс может продолжать работать независимо от управляющего SSH-канала. Поэтому сборки, CTest и другие длительные процессы запускаются через `job`.
 
-Для передачи файлов relay использует активное SSH-соединение, счётчик прогресса, таймауты и временные файлы. Для Linux без SFTP доступны скачивание и отправка через SSH exec.
+Для передачи файлов relay использует активное SSH-соединение, счётчик прогресса, таймауты и временные файлы. Для Linux и Windows без SFTP доступны скачивание и отправка через SSH exec.
 
 ## Длительные задания Windows
 
@@ -80,7 +80,7 @@ ssh_relay MAJOR.MINOR.PATCH.<8hex>
 
 `upload`/`download` работают только с обычными файлами, доступными текущему SSH-пользователю. Не поддерживаются каталоги, рекурсивная передача, специальные файлы, `sudo-upload` и `sudo-download`.
 
-Автоматическое resume в `0.9.0` **не поддерживается**. Размер частичного файла сам по себе недостаточен для доказательства, что это префикс того же исходного файла. Relay не имитирует безопасное resume без надёжной проверки идентичности данных.
+Докачка всегда требует явного выбора. Для Windows доступен `--resume` с проверкой SHA-256.
 
 Machine JSON и safe receipt реализованы только для коротких `exec`/`sudo-exec`. Они не расширяют поддержку интерактивного stdin/PTY и не добавляют автоматический retry. `operation_status=unknown` и `partial_success` запрещено автоматически повторять.
 
@@ -92,7 +92,7 @@ Machine JSON и safe receipt реализованы только для коро
 * Python 3.12+;
 * `paramiko`.
 
-Для удалённой Windows нужны OpenSSH Server и [исполнитель на Python 3.12+](docs/windows_jobs_ru.md).
+Для удалённой Windows нужны OpenSSH Server и Python 3.12+ для передачи без SFTP. Для длительных заданий дополнительно нужен [исполнитель](docs/windows_jobs_ru.md).
 
 Требования к удалённой Linux-системе:
 
@@ -133,8 +133,8 @@ py .\ssh_relay.py job tail [--name NAME] --job JOB [--lines N] [--bytes SIZE]
 py .\ssh_relay.py job wait [--name NAME] --job JOB [--poll-interval SECONDS] [--timeout SECONDS]
 py .\ssh_relay.py job stop [--name NAME] --job JOB [--grace SECONDS] [--force]
 py .\ssh_relay.py job list [--name NAME]
-py .\ssh_relay.py download [--name NAME] [--backend auto|sftp|exec-stream] [--overwrite] [--create-dirs] [--idle-timeout SECONDS] [--discard-partial] REMOTE_PATH LOCAL_PATH
-py .\ssh_relay.py upload [--name NAME] [--backend auto|sftp|exec-stream] [--overwrite] [--create-dirs] [--idle-timeout SECONDS] [--discard-partial] LOCAL_PATH REMOTE_PATH
+py .\ssh_relay.py download [--name NAME] [--windows] [--backend auto|sftp|exec-stream] [--overwrite] [--create-dirs] [--idle-timeout SECONDS] [--discard-partial|--resume] REMOTE_PATH LOCAL_PATH
+py .\ssh_relay.py upload [--name NAME] [--windows] [--backend auto|sftp|exec-stream] [--overwrite] [--create-dirs] [--idle-timeout SECONDS] [--discard-partial|--resume] LOCAL_PATH REMOTE_PATH
 py .\ssh_relay.py status [--name NAME] [--all]
 py .\ssh_relay.py stop [--name NAME] [--all]
 py .\ssh_relay.py list
@@ -251,7 +251,52 @@ py .\ssh_relay.py job stop --name prod --job build-app --force
 
 ## Длительные download/upload
 
-### Скачивание с узла без SFTP
+### Передача без SFTP на Windows и обратно
+
+С версии 0.19.0 параметр `--windows` указывает ОС **конечного** узла. По умолчанию
+он сразу выбирает `exec-stream`, даже если сервер предлагает SFTP. Нужны обновлённые
+клиент и daemon. Перезапустите daemon после обновления. В SSH-сеансе Windows должна
+работать команда `py.exe -3 -I -S --version` с Python 3.12 или новее. Используйте
+доверенный каталог запуска и проверенный путь поиска программ. Исполнитель `job`
+и установка модулей Python на сервере для этой операции не нужны.
+
+Для уже открытой сессии `dima-hp` команды одинаковы в cmd.exe и PowerShell.
+Они работают и при прямом подключении, и через [обратный проброс](docs/reverse_ssh_route_ru.md)
+с `daemon --via-host`. Python запускается только на конечной Windows.
+
+```cmd
+ssh_relay status --name dima-hp
+ssh_relay upload --name dima-hp --windows --create-dirs "./archive.bin" "incoming/Мой архив.bin"
+ssh_relay download --name dima-hp --windows "incoming/Мой архив.bin" "./copy.bin"
+```
+
+Можно явно указать `--backend exec-stream`. При явном `--backend auto` relay пробует
+SFTP и переходит к Python только при явном отказе в открытии подсистемы. Выбранный
+способ фиксируется до конца операции. Обрыв соединения прерывает передачу.
+
+Используйте обычный файл в защищённом от чужой записи каталоге. Укажите относительный
+путь от рабочего каталога SSH или полный путь вида `C:/Users/donpedro/file.bin`.
+Допустимы оба разделителя. В режиме Windows exec-stream исключены UNC, пути устройств,
+потоки NTFS, переходы через `..`, точки повторной обработки (включая ссылки и соединения
+каталогов) и файлы с несколькими жёсткими ссылками. Не меняйте файлы параллельно.
+Новый файл наследует права каталога. Путь и двоичные блоки идут через стандартный ввод.
+Перед переименованием частичного файла relay сверяет размер и SHA-256. Существующее
+назначение заменяется только при `--overwrite`.
+
+Если после обрыва остался `.имя.ssh-relay.part`, проверьте состояние сессии и файлов.
+Для продолжения добавьте `--resume` к исходной команде. Например,
+
+```cmd
+ssh_relay upload --name dima-hp --windows --resume "./archive.bin" "incoming/Мой архив.bin"
+ssh_relay download --name dima-hp --windows --resume "incoming/Мой архив.bin" "./copy.bin"
+```
+
+Relay сравнит SHA-256 частичного файла с началом источника до записи новых байтов.
+При несовпадении докачка остановится. Для явного перезапуска есть `--discard-partial`.
+Докачка доступна только с `--windows` и `exec-stream`. На медленном диске для проверки
+хеша большого файла может потребоваться увеличить `--idle-timeout` и общий таймаут.
+
+### Скачивание с Linux без SFTP
 
 Команда `ssh_relay download --name prod "/tmp/fixture.bin" "./fixture.bin"` сначала запрашивает SFTP.
 Если конечный сервер явно отклонил запрос подсистемы, relay открывает канал exec в том же соединении.
@@ -385,7 +430,7 @@ py .\ssh_relay.py upload --name prod ".\archive.bin" "/srv/incoming/archive.bin"
 
 Обрыв текущего чанка не считается успехом. Relay не повторяет изменяющий upload-чанк вслепую: сервер мог принять данные до потери подтверждения.
 
-После reconnect следующий запуск сначала делает `probe` и сравнивает фактическое состояние готового и частичного файла. Поскольку безопасное автоматическое resume пока не доказано, найденный partial требует явного решения пользователя/агента: сохранить для проверки либо удалить через `--discard-partial` и начать заново.
+После reconnect следующий запуск сначала делает `probe` и сравнивает фактическое состояние готового и частичного файла. Частичный файл можно сохранить для проверки, продолжить через `--windows --resume` либо удалить через `--discard-partial` и начать заново.
 
 `--overwrite` при этом не обходится.
 
@@ -505,7 +550,7 @@ PowerShell проверяет код через `$LASTEXITCODE`.
 ## Дальнейшие доработки
 
 * read-only диагностика risky transaction/receipt для последующей проверки `unknown`;
-* доказуемое resume с проверкой идентичности источника/partial;
+* докачка с проверкой начала файла для Linux и SFTP;
 * lifecycle receipts agent-safe для long-job и transfer;
 * завершение приёмки длительных sudo-заданий и интеграция с agent-safe (см. раздел ниже);
 * рекурсивная передача каталогов только после отдельной оценки лимитов и угроз;

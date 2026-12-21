@@ -213,6 +213,19 @@ def verify_route(root, port):
         assert digest == hashlib.sha256(destination.read_bytes()).hexdigest()
         cli("exec", "cmd.exe /d /c del ssh-relay-57.bin")
         cli("exec", "cmd.exe /d /c if exist ssh-relay-57.bin exit /b 9")
+        # SFTP на стенде доступен. Явно проверяем выбор exec без запроса подсистемы.
+        remote = r"relay76\Данные & %TEMP% (проверка).bin"
+        source.write_bytes(bytes(range(256)) * 4097 + b"\x00\x1a\xff")
+        assert "exec-stream" in cli("upload", "--windows", "--create-dirs", source, remote)
+        cli("upload", "--windows", source, remote, code=1)
+        assert "exec-stream" in cli("download", "--windows", "--overwrite", remote, destination)
+        assert source.read_bytes() == destination.read_bytes()
+        destination.unlink()
+        part = destination.with_name("." + destination.name + ".ssh-relay.part")
+        part.write_bytes(source.read_bytes()[:113])
+        cli("download", "--windows", "--resume", remote, destination)
+        assert not part.exists() and source.read_bytes() == destination.read_bytes()
+        print("Windows exec-stream: двоичный файл, обратный проброс и докачка подтверждены.", flush=True)
         if os.environ.get("RELAY_WINDOWS_JOB_PROBE") == "1":
             generation = status["verified_identity"]["connection_generation"]
             def restart():
