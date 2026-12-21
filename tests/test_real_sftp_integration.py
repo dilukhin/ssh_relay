@@ -177,6 +177,65 @@ class RealSFTPIntegrationTests(unittest.TestCase):
         # Чуть больше 1 МиБ, чтобы новый transfer-протокол выполнил минимум два чанка.
         return bytes(range(256)) * 4097 + b"ssh-relay-real-sftp-tail"
 
+    def test_change_selected_client_during_real_upload(self) -> None:
+        # Обе сборки учебные. Подменяем только выбор клиента в тесте, без установки.
+        old, new = "1" * 40, "2" * 40
+        self.stop_daemon()
+        self.overrides["SSH_RELAY_SOURCE_SHA"] = old
+        self.start_daemon()
+        baseline = (self.server.connection_count, len(self.server.auth_attempts))
+
+        def preflight(expected):
+            run = self.run_cli("status", "--json", "--name", SESSION_NAME)
+            self.assertEqual(expected, run.returncode)
+            return json.loads(run.stdout)["verified_identity"]
+
+        before = preflight(0)
+        self.assertEqual(old, before["daemon_source_sha"])
+        payload = self.payload()
+        source = self.local_root / "staged.bin"
+        source.write_bytes(payload)
+        started, resume = threading.Event(), threading.Event()
+        write = paramiko.SFTPHandle.write
+
+        def first_block(handle, offset, data):
+            status = write(handle, offset, data)
+            if not started.is_set() and status == paramiko.SFTP_OK:
+                started.set()
+                if not resume.wait(20):
+                    return paramiko.SFTP_FAILURE
+            return status
+
+        with patch.object(paramiko.SFTPHandle, "write", first_block):
+            with subprocess.Popen(
+                [sys.executable, str(ROOT / "ssh_relay.py"), "upload", "--name", SESSION_NAME,
+                 str(source), "/staged.bin"], cwd=ROOT, env=self.child_env(),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ) as upload:
+                try:
+                    self.assertTrue(started.wait(12))
+                    self.overrides["SSH_RELAY_SOURCE_SHA"] = new
+                    client = subprocess.run(
+                        [sys.executable, str(ROOT / "ssh_relay_entrypoint.py"), "doctor"],
+                        cwd=ROOT, env=self.child_env(), capture_output=True, timeout=8)
+                    self.assertEqual(client.returncode, 0)
+                    self.assertIn(new.encode(), client.stdout)
+                    self.assertIsNone(upload.poll())
+                    self.assertFalse((self.remote_root / "staged.bin").exists())
+                finally:
+                    resume.set()
+                    try:
+                        upload.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        upload.kill()
+                        raise
+                self.assertEqual(upload.returncode, 0)
+        self.assertEqual((self.remote_root / "staged.bin").read_bytes(), payload)
+        self.assertIsNone(preflight(10))
+        self.overrides["SSH_RELAY_SOURCE_SHA"] = old
+        self.assertEqual(preflight(0), before)
+        self.assertEqual(baseline, (self.server.connection_count, len(self.server.auth_attempts)))
+
     def test_real_sftp_multichunk_upload_download_roundtrip(self) -> None:
         payload = self.payload()
         source = self.local_root / "source.bin"
