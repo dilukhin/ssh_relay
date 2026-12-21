@@ -64,6 +64,46 @@ class CliControlPathTests(unittest.TestCase):
                     self.assertIn("Результат финальной записи неизвестен", errors.getvalue())
                     self.assertNotIn("обычным upload", errors.getvalue())
 
+    def test_upload_interrupt_warns_only_while_waiting_for_finish(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "data.bin"
+            source.write_bytes(b"abc")
+            for resume in (False, True):
+                command = ["upload", "--windows", "--overwrite", str(source), "dest"]
+                if resume:
+                    command.append("--resume")
+                args = self.parser.parse_args(command)
+                probe = {"ok": True, "backend": "exec-stream", "upload_connection": "a",
+                         "partial_path": ".dest.ssh-relay.part", "target_exists": True,
+                         "partial_size": 3 if resume else None}
+                for phase in ("begin", "finish"):
+                    replies = [probe]
+                    expected = ["probe", "begin"]
+                    if phase == "finish":
+                        replies.append({"ok": True, "bytes_uploaded": 3 if resume else 0})
+                        if not resume:
+                            replies.append({"ok": True, "bytes_uploaded": 3})
+                            expected.append("chunk")
+                        expected.append("finish")
+                    replies.append(KeyboardInterrupt())
+                    with (self.subTest(phase=phase, resume=resume),
+                          patch.object(ssh_relay, "read_session", return_value=self.session),
+                          patch.object(ssh_relay, "request_daemon", side_effect=replies) as send,
+                          contextlib.redirect_stderr(io.StringIO()) as errors,
+                          contextlib.redirect_stdout(io.StringIO()) as output):
+                        self.assertEqual(130, ssh_relay.upload_cmd(args))
+                        decode = ssh_relay.relay_transfers.decode_transfer_path
+                        self.assertEqual(expected, [decode(call.kwargs["local_path"])["phase"]
+                                                    for call in send.call_args_list])
+                        message = errors.getvalue()
+                        self.assertIn("Ctrl+C", message)
+                        self.assertNotIn("Загружено:", output.getvalue())
+                        self.assertEqual(phase == "finish", "Результат финальной записи неизвестен" in message)
+                        if phase == "finish":
+                            self.assertIn("Без записи", message)
+                            self.assertIn(".dest.ssh-relay.part", message)
+                            self.assertIn("SHA-256", message)
+
     def test_prefix_hash_stops_at_total_deadline(self):
         size = ssh_relay.relay_transfers.TRANSFER_CHUNK_SIZE
         elapsed = 0.0

@@ -900,17 +900,24 @@ def upload_cmd(args: argparse.Namespace) -> int:
         print(f"Локальный файл: {source}")
         print(f"Удалённый файл: {finish.get('remote_path', args.remote_path)}")
         return 0
+    except KeyboardInterrupt:
+        print("Клиент прерван по Ctrl+C.", file=sys.stderr)
+        exit_code = 130
     except (RelayError, OSError) as exc:  # noqa: F405
         print(f"Ошибка relay: {exc}", file=sys.stderr)
-        if finish_pending and not isinstance(exc, _UploadRejected):
-            print("Результат финальной записи неизвестен. Замена файла могла состояться "
-                  "или ещё выполняется. Не повторяйте upload для проверки.", file=sys.stderr)
-        if remote_partial or finish_pending:
-            partial_name = remote_partial or ".ssh-relay.part"
-            print(f"Без записи проверьте назначение {args.remote_path} и частичный файл {partial_name}. "
-                  "Сравните размеры и SHA-256 с исходным файлом или его соответствующей частью.",
-                  file=sys.stderr)
-        return 1
+        if isinstance(exc, _UploadRejected):
+            finish_pending = False
+        exit_code = 1
+
+    if finish_pending:
+        print("Результат финальной записи неизвестен. Замена файла могла состояться "
+              "или ещё выполняется. Не повторяйте upload для проверки.", file=sys.stderr)
+    if remote_partial or finish_pending:
+        partial_name = remote_partial or ".ssh-relay.part"
+        print(f"Без записи проверьте назначение {args.remote_path} и частичный файл {partial_name}. "
+              "Сравните размеры и SHA-256 с исходным файлом или его соответствующей частью.",
+              file=sys.stderr)
+    return exit_code
 
 
 def _top_level_subparsers(parser: argparse.ArgumentParser) -> argparse._SubParsersAction:
