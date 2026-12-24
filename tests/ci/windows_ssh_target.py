@@ -226,6 +226,12 @@ def verify_route(root, port):
         cli("download", "--windows", "--resume", remote, destination)
         assert not part.exists() and source.read_bytes() == destination.read_bytes()
         print("Windows exec-stream: двоичный файл, обратный проброс и докачка подтверждены.", flush=True)
+        saved = root / "скачано"
+        saved.mkdir()
+        cli("upload", "--windows", source, "relay76")
+        cli("download", "--windows", r"relay76\source.bin", saved)
+        assert (saved / source.name).read_bytes() == source.read_bytes()
+        print("Папки назначения через обратный проброс без SFTP проверены.", flush=True)
         if os.environ.get("RELAY_WINDOWS_JOB_PROBE") == "1":
             generation = status["verified_identity"]["connection_generation"]
             def restart():

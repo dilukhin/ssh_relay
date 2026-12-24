@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ssh_relay_core as core
-from localhost_ssh_server import LoopbackSSHServer, _RelayTestServer
+from localhost_ssh_server import LoopbackSSHServer, _RelayTestServer, _RootedSFTPServer
 from reverse_ssh_fixture import ReverseSSHFixture
 import ssh_relay_transfers as transfers
 
@@ -176,6 +176,150 @@ class RealSFTPIntegrationTests(unittest.TestCase):
     def payload() -> bytes:
         # Чуть больше 1 МиБ, чтобы новый transfer-протокол выполнил минимум два чанка.
         return bytes(range(256)) * 4097 + b"ssh-relay-real-sftp-tail"
+
+    def test_sftp_auto_directory_syntax_and_legacy_requests(self):
+        source = self.local_root / "x"
+        source.write_bytes(b"new")
+        folder = self.remote_root / "dst"
+        folder.mkdir()
+        args = ("upload", "--name", SESSION_NAME, source)
+        for method in ("auto", "sftp"):
+            for name, parent in (("dst\\", folder), (r"dst\.", folder), (r"dst\..", self.remote_root)):
+                with self.subTest(method=method, name=name):
+                    result = self.run_cli(*args, "--backend", method, name)
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertEqual(b"new", (parent / "x").read_bytes())
+                    (parent / "x").unlink()
+        # Клиент 0.19 не передаёт detect_directory и не понимает ответ о папке.
+        for present in (False, True):
+            target = self.remote_root / "name"
+            if present:
+                target.write_bytes(b"old")
+            probe = core.request_daemon(self.session, "upload", remote_path="name\\", overwrite=True,
+                                        create_dirs=False, content_b64="", local_path=transfers.encode_transfer_path(
+                                            "x", kind="upload", phase="probe", backend="auto", total_size=3))
+            self.assertFalse(probe["ok"])
+            result = self.run_cli(*args, "--overwrite", "name\\")
+            self.assertEqual(1, result.returncode, result.stderr)
+            self.assertEqual(present, target.exists())
+            if present:
+                self.assertEqual(b"old", target.read_bytes())
+        self.assertEqual([], self.server.commands)
+
+    def test_sftp_probe_errors_preserve_partial(self):
+        source = self.local_root / "x"
+        source.write_bytes(b"new")
+        folder = self.remote_root / "dst"
+        folder.mkdir()
+        partial = folder / ".x.ssh-relay.part"
+        partial.write_bytes(b"preserve")
+        original = _RootedSFTPServer.lstat
+        for failure in (paramiko.SFTP_PERMISSION_DENIED, paramiko.SFTP_FAILURE):
+            checked = []
+
+            def denied(server, path):
+                if path == "dst/" + partial.name:
+                    checked.append(path)
+                    return failure
+                return original(server, path)
+
+            with self.subTest(failure=failure), patch.object(_RootedSFTPServer, "lstat", denied), \
+                    patch.object(_RootedSFTPServer, "open", return_value=paramiko.SFTP_FAILURE) as opened:
+                result = self.run_cli("upload", "--name", SESSION_NAME, "--create-dirs", source, "dst")
+                self.assertEqual(1, result.returncode)
+                self.assertIn("SFTP не подтвердил", result.stderr)
+                self.assertEqual(["dst/" + partial.name], checked)
+                opened.assert_not_called()
+                self.assertEqual(b"preserve", partial.read_bytes())
+                self.assertFalse((folder / "x").exists())
+                self.assertEqual([], self.server.commands)
+
+    @unittest.skipIf(os.name == "nt", "Создание символических ссылок требует прав Windows.")
+    def test_sftp_partial_symlink_and_exclusive_creation(self):
+        source = self.local_root / "x"
+        source.write_bytes(b"new")
+        folder = self.remote_root / "dst"
+        folder.mkdir()
+        partial = folder / ".x.ssh-relay.part"
+        other = self.remote_root / "other"
+        partial.symlink_to(other)
+        args = ("upload", "--name", SESSION_NAME, source)
+        for path in ("dst", "dst/", "dst/x"):
+            for flags in ((), ("--overwrite", "--discard-partial")):
+                with self.subTest(path=path, flags=flags):
+                    result = self.run_cli(*args, path, *flags)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertTrue(partial.is_symlink())
+                    self.assertFalse(other.exists())
+                    self.assertFalse((folder / "x").exists())
+        partial.unlink()
+        original = _RootedSFTPServer.open
+
+        def concurrent_create(server, path, flags, attr):
+            if flags & os.O_CREAT:
+                partial.write_bytes(b"other writer")
+            return original(server, path, flags, attr)
+
+        with patch.object(_RootedSFTPServer, "open", concurrent_create):
+            self.assertEqual(1, self.run_cli(*args, "dst").returncode)
+        self.assertEqual(b"other writer", partial.read_bytes())
+        self.assertFalse((folder / "x").exists())
+        self.assertEqual([], self.server.commands)
+
+    @unittest.skipIf(os.name == "nt", "Создание символических ссылок требует прав Windows.")
+    def test_sftp_rechecks_partial_before_writing_and_publishing(self):
+        partial = self.remote_root / ".x.ssh-relay.part"
+        other = self.remote_root / "other"
+        partial.symlink_to(other)
+        for phase in ("begin", "chunk", "finish"):
+            with self.subTest(phase=phase):
+                expected = b"old" if phase == "finish" else b""
+                other.write_bytes(expected)
+                reply = core.request_daemon(
+                    self.session, "upload", remote_path="x", overwrite=True, create_dirs=False,
+                    content_b64="YWJj" if phase == "chunk" else "",
+                    local_path=transfers.encode_transfer_path(
+                        "x", kind="upload", phase=phase, backend="sftp", total_size=3,
+                        offset=0, discard_partial=True))
+                self.assertFalse(reply["ok"])
+                self.assertIn("обычный частичный файл", reply["protocol_error"])
+                self.assertTrue(partial.is_symlink())
+                self.assertEqual(expected, other.read_bytes())
+                self.assertFalse((self.remote_root / "x").exists())
+        self.assertEqual([], self.server.commands)
+
+    def test_sftp_directory_targets(self):
+        source = self.local_root / "Имя с пробелом.bin"
+        source.write_bytes(b"payload")
+        folder = self.remote_root / "incoming"
+        folder.mkdir(parents=True, exist_ok=True)
+        args = ("upload", "--name", SESSION_NAME, source)
+        upload = self.run_cli(*args, "/incoming")
+        self.assertEqual(0, upload.returncode, upload.stderr)
+        self.assertEqual(source.read_bytes(), (folder / source.name).read_bytes())
+        self.assertEqual(1, self.run_cli(*args, "/incoming/").returncode)
+        self.assertEqual(1, self.run_cli(*args, "/missing/").returncode)
+        self.assertFalse((self.remote_root / "missing").exists())
+        created = self.run_cli(*args, "--create-dirs", "/new/")
+        self.assertEqual(0, created.returncode, created.stderr)
+        self.assertEqual(source.read_bytes(), (self.remote_root / "new" / source.name).read_bytes())
+        target = self.local_root / "saved"
+        remote = "/incoming/" + source.name
+        get = ("download", "--name", SESSION_NAME, remote)
+        self.assertEqual(1, self.run_cli(*get, str(target) + "/").returncode)
+        self.assertFalse(target.exists())
+        result = self.run_cli(*get, "--create-dirs", str(target) + "/")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(source.read_bytes(), (target / source.name).read_bytes())
+        self.assertEqual(1, self.run_cli(*get, target).returncode)
+        (target / source.name).write_bytes(b"old")
+        self.assertEqual(0, self.run_cli("download", "--name", SESSION_NAME, "--overwrite",
+                                         remote.replace("/", "\\"), target).returncode)
+        self.assertEqual(source.read_bytes(), (target / source.name).read_bytes())
+        (folder / source.name).unlink()
+        (folder / source.name).mkdir()
+        self.assertEqual(1, self.run_cli(*args, "--overwrite", "/incoming").returncode)
+        self.assertEqual([], list((folder / source.name).iterdir()))
 
     def test_real_sftp_multichunk_upload_download_roundtrip(self) -> None:
         payload = self.payload()
@@ -363,6 +507,26 @@ class RealSFTPIntegrationTests(unittest.TestCase):
             self.assertIn("exec-stream", result.stdout)
         return result
 
+    def test_windows_directory_targets_and_resume(self):
+        self.configure_windows_transfer()
+        source = self.local_root / "Мой файл.bin"
+        source.write_bytes(b"abc\x00def")
+        self.windows_cli("upload", source, "box\\", code=1)
+        self.windows_cli("upload", source, "box\\", "--create-dirs")
+        target = self.remote_root / "box" / source.name
+        self.assertEqual(source.read_bytes(), target.read_bytes())
+        self.windows_cli("upload", source, "box", code=1)
+        target.unlink()
+        transfers.local_partial_path(target).write_bytes(b"abc")
+        self.windows_cli("upload", "--resume", source, "box")
+        self.assertEqual(source.read_bytes(), target.read_bytes())
+        source.unlink()
+        transfers.local_partial_path(source).write_bytes(b"ab")
+        self.windows_cli("download", "--resume", "box\\" + target.name, self.local_root)
+        self.assertEqual(source.read_bytes(), target.read_bytes())
+        self.windows_cli("upload", source, ".")
+        self.assertEqual(source.read_bytes(), (self.remote_root / source.name).read_bytes())
+
     def test_windows_finish_timeout_and_lost_confirmation(self):
         source = self.local_root / "data"
         source.write_bytes(b"new")
@@ -504,30 +668,38 @@ class RealSFTPIntegrationTests(unittest.TestCase):
         self.assertTrue(alias.exists())
         self.assertEqual(source.read_bytes(), b"x")
 
-    def configure_upload(self, target, total, *, interrupt=False, corrupt=False):
+    def configure_upload(self, target, total, *, interrupt=False, corrupt=False, before_phase=None, spelling=None):
         self.stop_daemon()
         self.server.sftp_root = None
-        name = os.fsencode(target)
+        name = os.fsencode(os.path.join(spelling, target.name) if spelling else target)
         allowed = {}
         for phase in ("probe", "begin", "chunk", "finish"):
             for offset in {0, total, *range(0, total, transfers.TRANSFER_CHUNK_SIZE)}:
                 for overwrite in (False, True):
                     for discard in (False, True):
-                        command = transfers._upload_command(phase, len(name), offset, total, overwrite, True, discard)
-                        allowed[command] = phase
+                        for pinned in (False, True) if phase == "probe" else (True,):
+                            command = transfers._upload_command(
+                                phase, len(name), offset, total, overwrite, True, discard, pinned=pinned)
+                            allowed[command] = phase
 
         def serve(channel, command):
             try:
                 channel.settimeout(4)
                 with channel.makefile("rb") as stream:
                     data = stream.read(transfers.TRANSFER_CHUNK_SIZE + 8192)
-                if command not in allowed or not data.startswith(name):
+                folder = os.fsencode(target.parent)
+                directory_probe = transfers._upload_command("probe", len(folder), 0, total, False, True, False)
+                is_folder = command == directory_probe and data == folder
+                if not is_folder and (command not in allowed or not data.startswith(name)):
                     channel.send_exit_status(1)
                     return
-                if corrupt and allowed[command] == "chunk":
+                if before_phase and not is_folder:
+                    before_phase(allowed[command])
+                if corrupt and allowed.get(command) == "chunk":
                     data = data[:-1] + bytes([data[-1] ^ 1])
-                result = subprocess.run(["/bin/sh", "-c", command], input=data, timeout=5, capture_output=True)
-                if interrupt and allowed[command] == "chunk":
+                result = subprocess.run(["/bin/sh", "-c", command], input=data, timeout=5,
+                                        capture_output=True, cwd=self.remote_root)
+                if interrupt and allowed.get(command) == "chunk":
                     channel.get_transport().close()
                     return
                 channel.sendall(result.stdout)
@@ -537,6 +709,101 @@ class RealSFTPIntegrationTests(unittest.TestCase):
                 channel.close()
         self.server.execute_command = serve
         self.start_daemon()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Нужны утилиты Linux.")
+    def test_exec_stream_literal_backslash_in_auto(self):
+        source = self.local_root / r"a\b"
+        source.write_bytes(b"content")
+        folder = self.remote_root / "dir"
+        folder.mkdir()
+        refused = self.run_cli("upload", "--name", SESSION_NAME, source, "/")
+        self.assertEqual(1, refused.returncode)
+        self.assertFalse((self.remote_root / "a").exists())
+        for path in (str(folder) + "/.", str(folder), str(folder) + "/"):
+            with self.subTest(path=path):
+                self.configure_upload(folder / source.name, 7, spelling=path)
+                result = self.run_cli("upload", "--name", SESSION_NAME, "--create-dirs", source, path)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(source.read_bytes(), (folder / source.name).read_bytes())
+                (folder / source.name).unlink()
+        folder.rmdir()
+        result = self.run_cli("upload", "--name", SESSION_NAME, "--create-dirs", source, str(folder) + "/")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(source.read_bytes(), (folder / source.name).read_bytes())
+        self.configure_upload(self.remote_root / source.name, 7, spelling=".")
+        result = self.run_cli("upload", "--name", SESSION_NAME, "--create-dirs", source, ".")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(source.read_bytes(), (self.remote_root / source.name).read_bytes())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Нужны утилиты Linux.")
+    def test_exec_stream_rejects_directory_links_and_replacements(self):
+        source = self.local_root / "x"
+        source.write_bytes(b"new")
+        other = self.remote_root / "other"
+        other.mkdir(parents=True)
+        folder = self.remote_root / "dst"
+        folder.symlink_to(other, target_is_directory=True)
+        args = ("upload", "--name", SESSION_NAME, "--backend", "exec-stream", "--create-dirs", source)
+        for suffix in ("", "/", "/."):
+            with self.subTest(suffix=suffix):
+                path = str(folder) + suffix
+                self.configure_upload(folder / source.name, 3, spelling=path)
+                result = self.run_cli(*args, path)
+                self.assertEqual(1, result.returncode)
+                self.assertIn("ссылка", result.stderr)
+                self.assertEqual([], list(other.iterdir()))
+        folder.unlink()
+        for phase in ("begin", "chunk", "finish"):
+            for link in (False, True):
+                with self.subTest(phase=phase, link=link):
+                    folder.mkdir()
+                    moved = self.remote_root / "old"
+
+                    def replace(current):
+                        if current == phase:
+                            folder.rename(moved)
+                            if link:
+                                folder.symlink_to(other, target_is_directory=True)
+                            else:
+                                folder.mkdir()
+
+                    self.configure_upload(folder / source.name, 3, before_phase=replace)
+                    result = self.run_cli(*args, folder)
+                    self.assertEqual(1, result.returncode)
+                    self.assertTrue(moved.is_dir())
+                    self.assertEqual([], list(folder.iterdir()))
+                    self.assertEqual([], list(other.iterdir()))
+                    self.assertFalse((moved / "x").exists())
+                    if phase == "begin":
+                        self.assertEqual([], list(moved.iterdir()))
+                    else:
+                        self.assertEqual(b"" if phase == "chunk" else b"new",
+                                         (moved / ".x.ssh-relay.part").read_bytes())
+                    if link:
+                        folder.unlink()
+                    else:
+                        folder.rmdir()
+                    shutil.rmtree(moved)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Нужны утилиты Linux.")
+    def test_exec_stream_directory_targets(self):
+        source = self.local_root / "данные $(false).bin"
+        source.write_bytes(b"abc\x00def")
+        folder = self.remote_root / "dir"
+        folder.mkdir(parents=True)
+        target = folder / source.name
+        self.configure_upload(target, source.stat().st_size)
+        result = self.run_cli("upload", "--name", SESSION_NAME, "--create-dirs", source, folder)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("exec-stream", result.stdout)
+        self.assertEqual(source.read_bytes(), target.read_bytes())
+        self.assertNotIn(target.name, str(self.server.commands))
+        source.unlink()
+        self.configure_exec_server(target)
+        result = self.run_cli("download", "--name", SESSION_NAME, "--backend", "exec-stream",
+                              target, self.local_root)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(source.read_bytes(), target.read_bytes())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Нужны утилиты Linux.")
     def test_upload_exec_stream_binary_and_partial(self):

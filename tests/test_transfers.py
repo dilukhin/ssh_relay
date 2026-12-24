@@ -104,10 +104,14 @@ class FakeSFTP:
         if path in self.directories:
             return FakeAttrs(0, stat.S_IFDIR | 0o700, 100)
         if path not in self.files:
-            raise OSError("not found")
+            raise FileNotFoundError(errno.ENOENT, "not found")
         return FakeAttrs(len(self.files[path]), mtime=self.mtimes.get(path, 100))
 
+    lstat = stat
+
     def open(self, path, mode):
+        if "x" in mode and path in self.files:
+            raise FileExistsError(path)
         return FakeFile(self, path, mode)
 
     def mkdir(self, path):
@@ -179,7 +183,6 @@ FAKE_CORE = types.SimpleNamespace(
     remote_parent_directory=remote_parent_directory,
     ensure_remote_directory=ensure_remote_directory,
 )
-transfers.install(FAKE_CORE)
 
 
 def envelope(path, kind, phase, **kwargs):
@@ -187,6 +190,17 @@ def envelope(path, kind, phase, **kwargs):
 
 
 class TransferTests(unittest.TestCase):
+    def setUp(self):
+        # Подмена действует только внутри теста, независимо от порядка импорта CLI.
+        fake = patch.multiple(transfers, _core=FAKE_CORE, _legacy_download=legacy_download,
+                              _legacy_upload=legacy_upload)
+        fake.start()
+        self.addCleanup(fake.stop)
+
+    def test_directory_probe_requires_client_support(self):
+        with self.assertRaises(RelayError):
+            transfers._directory_probe({}, "exec-stream")
+
     def test_publish_refuses_file_created_by_another_writer(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "result"
