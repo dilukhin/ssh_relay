@@ -22,15 +22,19 @@ def reserved(part):
     return PureWindowsPath(part).is_reserved()
 
 
+def valid_filename(part):
+    return bool(part and not part.endswith((" ", "."))
+                and not re.search(r'[\x00-\x1f<>:"/\\|?*]', part)
+                and not reserved(part))
+
+
 def checked_path(name):
     # Не допускаем UNC, пространства устройств, потоки NTFS и пути вида C:имя.
     name = name.replace("\\", "/")
     check(not name.startswith("/") and not name.endswith("/"))
     relative = re.sub(r"^[A-Za-z]:/", "", name)
     for part in relative.split("/"):
-        check(part == "." or (part and not part.endswith((" ", "."))
-              and not re.search(r'[\x00-\x1f<>:"|?*]', part)
-              and not reserved(part)))
+        check(part == "." or valid_filename(part))
     check(relative.split("/")[-1] not in ("", "."))
     path = Path(name)
     for parent in reversed(path.parents):
@@ -38,13 +42,13 @@ def checked_path(name):
     return path
 
 
-def inspect_path(path, directory=False):
+def inspect_path(path, directory=False, *, allow_directory=False):
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
     check(not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
-    if directory:
+    if directory or (allow_directory and stat.S_ISDIR(info.st_mode)):
         check(stat.S_ISDIR(info.st_mode))
     else:
         check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
@@ -90,7 +94,9 @@ def download(path, req, deadline):
 
 def upload(path, req, data, deadline):
     part = path.with_name(f".{path.name}.ssh-relay.part")
-    target = inspect_path(path)
+    target = inspect_path(path, allow_directory=req["phase"] == "probe")
+    if target and stat.S_ISDIR(target.st_mode):
+        return b"D\n"
     info = inspect_path(part)
     phase, offset, total = req["phase"], req["offset"], req["total_size"]
     if phase == "probe":

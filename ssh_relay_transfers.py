@@ -254,6 +254,8 @@ def _remote_target_state(
         return False, None
     mode = getattr(attrs, "st_mode", 0)
     if mode and stat.S_ISDIR(mode):
+        if meta["phase"] == "probe":
+            return True, attrs
         raise core.RelayError("Удалённый путь указывает на каталог, а не на файл.")
     if mode and not stat.S_ISREG(mode):
         raise core.RelayError("Удалённый путь существует, но не является обычным файлом.")
@@ -689,7 +691,12 @@ def _upload_command(phase, path_length, offset, size, overwrite, create_dirs, di
         'p=${p%.}; test "${#p}" -eq ' + str(path_length) + '; '
         'case "$p" in /*) ;; *) p="./$p";; esac; '
         'd=${p%/*}; d=${d:-/}; t="$d/.${p##*/}.ssh-relay.part"; '
-        'test ! -L "$p" && test ! -L "$t" || exit 11; '
+        'test ! -L "$p" || exit 11; '
+    )
+    if phase == "probe":
+        common += 'if test -d "$p"; then echo D; exit 0; fi; '
+    common += (
+        'test ! -L "$t" || exit 11; '
         'exists=0; part=-; '
         'if test -e "$p"; then test -f "$p" || exit 11; exists=1; fi; '
         'if test -e "$t"; then test -f "$t" && test "$(stat -c %h "$t")" = 1 || exit 11; '
@@ -716,6 +723,13 @@ def _upload_command(phase, path_length, offset, size, overwrite, create_dirs, di
                      'expected=$(cat); actual=$(sha256sum < "$t"); '
                      'test "${actual%% *}" = "$expected" || exit 14; '
                      + publish + 'stat -c %s "$p"')
+
+
+def _directory_probe(meta, backend):
+    # Старые клиенты не умеют повторить проверку с уточнённым именем.
+    if meta.get("detect_directory") is not True:
+        raise _require_core().RelayError("Удалённый путь указывает на каталог, а не на файл.")
+    return {"ok": True, "backend": backend, "target_is_directory": True}
 
 
 def _exec_upload(client, path, meta, content, overwrite, create_dirs, deadline):
@@ -760,6 +774,8 @@ def _exec_upload(client, path, meta, content, overwrite, create_dirs, deadline):
     result = dict(ok=True, backend="exec-stream", local_path=meta["local_path"], remote_path=path,
                   total_bytes=total, partial_path=remote_partial_path(path))
     if phase == "probe":
+        if data == b"D\n":
+            return _directory_probe(meta, "exec-stream")
         match = re.fullmatch(rb"([01]) (-|[0-9]+) ([01])\n", data)
         if not match:
             raise core.RelayError("Не удалось проверить назначение.")
@@ -822,7 +838,10 @@ def upload_file_content(
         raise core.RelayError("Некорректный способ отправки.")
 
     def via_sftp(sftp):
-        result = _sftp_upload(sftp, core.normalize_remote_sftp_path(remote_path), meta, content,
+        path = core.normalize_remote_sftp_path(remote_path)
+        if phase == "probe" and path.endswith("/"):
+            return _directory_probe(meta, "sftp")
+        result = _sftp_upload(sftp, path, meta, content,
                               overwrite, create_dirs, timeout_seconds)
         return {**result, "backend": "sftp"}
 
@@ -910,7 +929,9 @@ def _sftp_upload(sftp, remote_target, meta, content, overwrite, create_dirs, tim
                 "Удалённый каталог назначения не существует. Укажите --create-dirs или создайте его вручную."
             ) from exc
 
-    target_exists, _ = _remote_target_state(sftp, remote_target, meta, timeout_seconds)
+    target_exists, attrs = _remote_target_state(sftp, remote_target, meta, timeout_seconds)
+    if attrs is not None and stat.S_ISDIR(getattr(attrs, "st_mode", 0) or 0):
+        return _directory_probe(meta, "sftp")
     partial_size = _optional_stat_size(sftp, partial, meta, timeout_seconds)
 
     if phase == "probe":

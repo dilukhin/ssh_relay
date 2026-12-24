@@ -179,7 +179,6 @@ FAKE_CORE = types.SimpleNamespace(
     remote_parent_directory=remote_parent_directory,
     ensure_remote_directory=ensure_remote_directory,
 )
-transfers.install(FAKE_CORE)
 
 
 def envelope(path, kind, phase, **kwargs):
@@ -187,6 +186,17 @@ def envelope(path, kind, phase, **kwargs):
 
 
 class TransferTests(unittest.TestCase):
+    def setUp(self):
+        # Подмена действует только внутри теста, независимо от порядка импорта CLI.
+        fake = patch.multiple(transfers, _core=FAKE_CORE, _legacy_download=legacy_download,
+                              _legacy_upload=legacy_upload)
+        fake.start()
+        self.addCleanup(fake.stop)
+
+    def test_directory_probe_requires_client_support(self):
+        with self.assertRaises(RelayError):
+            transfers._directory_probe({}, "exec-stream")
+
     def test_publish_refuses_file_created_by_another_writer(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "result"
