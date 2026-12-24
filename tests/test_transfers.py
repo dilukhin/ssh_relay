@@ -104,10 +104,14 @@ class FakeSFTP:
         if path in self.directories:
             return FakeAttrs(0, stat.S_IFDIR | 0o700, 100)
         if path not in self.files:
-            raise OSError("not found")
+            raise FileNotFoundError(errno.ENOENT, "not found")
         return FakeAttrs(len(self.files[path]), mtime=self.mtimes.get(path, 100))
 
+    lstat = stat
+
     def open(self, path, mode):
+        if "x" in mode and path in self.files:
+            raise FileExistsError(path)
         return FakeFile(self, path, mode)
 
     def mkdir(self, path):

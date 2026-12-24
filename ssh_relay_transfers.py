@@ -237,9 +237,11 @@ def _optional_stat(
     fallback_timeout: float,
 ) -> Any | None:
     try:
-        return _timed_call(meta, fallback_timeout, lambda: sftp.stat(path))
-    except OSError:
-        return None
+        return _timed_call(meta, fallback_timeout, lambda: sftp.lstat(path))
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None
+        raise _require_core().RelayError("SFTP не подтвердил тип и наличие удалённого пути.") from exc
 
 
 def _remote_target_state(
@@ -257,7 +259,7 @@ def _remote_target_state(
         if meta["phase"] == "probe":
             return True, attrs
         raise core.RelayError("Удалённый путь указывает на каталог, а не на файл.")
-    if mode and not stat.S_ISREG(mode):
+    if not mode or not stat.S_ISREG(mode):
         raise core.RelayError("Удалённый путь существует, но не является обычным файлом.")
     return True, attrs
 
@@ -271,7 +273,11 @@ def _optional_stat_size(
     attrs = _optional_stat(sftp, path, meta, fallback_timeout)
     if attrs is None:
         return None
-    return int(getattr(attrs, "st_size", 0) or 0)
+    size = getattr(attrs, "st_size", None)
+    if (not stat.S_ISREG(getattr(attrs, "st_mode", 0) or 0)
+            or type(size) is not int or size < 0):
+        raise _require_core().RelayError("SFTP не подтвердил обычный частичный файл и его размер.")
+    return size
 
 
 def _ensure_remote_directory(
@@ -293,31 +299,18 @@ def _ensure_remote_directory(
         if not part or part == ".":
             continue
         current = posixpath.join(current, part) if current else part
-        try:
-            attrs = _timed_call(meta, fallback_timeout, lambda path=current: sftp.stat(path))
-        except core.RelayError:
-            raise
-        except OSError:
+        attrs = _optional_stat(sftp, current, meta, fallback_timeout)
+        if attrs is None:
             try:
                 _timed_call(meta, fallback_timeout, lambda path=current: sftp.mkdir(path))
-            except core.RelayError:
-                raise
             except OSError as exc:
-                # Возможна гонка с другим создателем каталога: перепроверяем путь.
-                try:
-                    attrs = _timed_call(meta, fallback_timeout, lambda path=current: sftp.stat(path))
-                except core.RelayError:
-                    raise
-                except OSError:
+                # Папку мог одновременно создать другой процесс.
+                attrs = _optional_stat(sftp, current, meta, fallback_timeout)
+                if attrs is None:
                     raise core.RelayError(f"Не удалось создать удалённый каталог: {current}") from exc
-                mode = getattr(attrs, "st_mode", 0)
-                if mode and stat.S_ISDIR(mode):
-                    continue
-                raise core.RelayError(f"Удалённый путь {current} существует, но не является каталогом.") from exc
-            continue
-
-        mode = getattr(attrs, "st_mode", 0)
-        if mode and not stat.S_ISDIR(mode):
+            else:
+                continue
+        if not stat.S_ISDIR(getattr(attrs, "st_mode", 0) or 0):
             raise core.RelayError(f"Удалённый путь {current} существует, но не является каталогом.")
 
 
@@ -683,18 +676,41 @@ def _sftp_download(sftp: Any, remote_source: str, meta: dict[str, Any],
     }
 
 
-def _upload_command(phase, path_length, offset, size, overwrite, create_dirs, discard):
-    """Только проверенные числа и постоянные фрагменты. Путь и данные идут по stdin."""
+def _upload_command(phase, path_length, offset, size, overwrite, create_dirs, discard, *, pinned=False):
+    """Путь, ожидаемая пара устройство/inode и данные идут по stdin."""
     common = (
-        "set -eu; umask 077; export LC_ALL=C; "
+        "set -efu; umask 077; export LC_ALL=C; unset CDPATH; "
         f"p=$(dd bs=1 count={path_length} 2>/dev/null && printf .); "
         'p=${p%.}; test "${#p}" -eq ' + str(path_length) + '; '
-        'case "$p" in /*) ;; *) p="./$p";; esac; '
-        'd=${p%/*}; d=${d:-/}; t="$d/.${p##*/}.ssh-relay.part"; '
+        'case "$p" in /*) cd /;; *) p="./$p";; esac; '
+        'd=${p%/*}; p="./${p##*/}"; t="./.${p##*/}.ssh-relay.part"; '
+    )
+    common += 'IFS= read -r expected; ' if pinned else 'expected=""; '
+    # Входим в папки по компонентам без раскрытия шаблонов. После cd
+    # подмена имени родителя не перенаправит запись в другую папку.
+    common += (
+        'created=0; IFS=/; set -- $d; unset IFS; '
+        'for component do case "$component" in ""|.) continue;; esac; '
+        'q="./$component"; test ! -L "$q" || exit 11; '
+        'if test ! -e "$q"; then '
+    )
+    if phase == "probe":
+        common += 'test -z "$expected" || exit 15; echo "0 - 0 -"; exit 0; '
+    elif phase == "begin" and create_dirs:
+        common += ('test -z "$expected" || test "$expected" = - || exit 15; '
+                   'mkdir "$q"; created=1; ')
+    else:
+        common += 'exit 15; '
+    common += (
+        'fi; before=$(stat -c %d:%i "$q"); cd -P "$q" || exit 15; '
+        'test "$before" = "$(stat -c %d:%i .)" || exit 15; done; '
+        'identity=$(stat -c %d:%i .); '
+        'case "$expected" in "") ;; -) test "$created" = 1 || exit 15;; '
+        '*) test "$expected" = "$identity" || exit 15;; esac; '
         'test ! -L "$p" || exit 11; '
     )
     if phase == "probe":
-        common += 'if test -d "$p"; then echo D; exit 0; fi; '
+        common += 'if test -d "$p"; then id=$(stat -c %d:%i "$p"); echo "D $id"; exit 0; fi; '
     common += (
         'test ! -L "$t" || exit 11; '
         'exists=0; part=-; '
@@ -703,16 +719,14 @@ def _upload_command(phase, path_length, offset, size, overwrite, create_dirs, di
         'part=$(stat -c %s "$t"); fi; '
     )
     if phase == "probe":
-        return common + ('parent=0; if test -d "$d"; then parent=1; fi; '
-                         'echo "$exists $part $parent"')
+        return common + 'echo "$exists $part 1 $identity"'
+
     if not overwrite:
         common += 'test "$exists" = 0 || exit 12; '
     if phase == "begin":
-        if create_dirs:
-            common += 'mkdir -p "$d"; '
         if discard:
             common += 'if test "$part" != -; then rm "$t"; fi; '
-        return common + '(set -C; : > "$t"); stat -c %s "$t"'
+        return common + '(set -C; : > "$t"); bytes=$(stat -c %s "$t"); echo "$bytes $identity"'
     if phase == "chunk":
         return common + (f'test "$part" = {offset} || exit 13; '
                          'dd bs=65536 of="$t" oflag=append,nofollow conv=notrunc,nocreat 2>/dev/null; '
@@ -760,30 +774,56 @@ def _exec_upload(client, path, meta, content, overwrite, create_dirs, deadline):
         raw = path.encode("utf-8")
         if len(raw) > 4096 or posixpath.basename(path) in ("", ".", ".."):
             raise core.RelayError("Недопустимый путь назначения.")
-        command = _upload_command(phase, len(raw), offset, total, overwrite, create_dirs, meta.get("discard_partial"))
+        identity = meta.get("directory_id")
+        if identity is not None:
+            if not isinstance(identity, str) or not re.fullmatch(r"[0-9]{1,20}:[0-9]{1,20}|-", identity):
+                raise core.RelayError("Некорректный идентификатор каталога.")
+            if identity == "-" and (phase != "begin" or not create_dirs):
+                raise core.RelayError("Не подтверждён каталог назначения.")
+            raw_header = identity.encode("ascii") + b"\n"
+        else:
+            raw_header = b""
+        command = _upload_command(phase, len(raw), offset, total, overwrite, create_dirs,
+                                  meta.get("discard_partial"), pinned=identity is not None)
         with _transfer_channel(client, deadline) as channel:
             channel.exec_command(command)
-            channel.sendall(raw + content)
+            channel.sendall(raw + raw_header + content)
             channel.shutdown_write()
             data, code = _stream_response(channel, 96, deadline)
             if code != 0:
                 reason = {11: "Недопустимый тип файла или ссылка.", 12: "Файл уже существует.",
-                          13: "Размер частичного файла изменился.", 14: "Не совпадает SHA-256."}
+                          13: "Размер частичного файла изменился.", 14: "Не совпадает SHA-256.",
+                          15: "Каталог назначения отсутствует или изменился."}
                 raise core.RelayError(reason.get(code, f"Запись не подтверждена, код завершения {code}."))
 
     result = dict(ok=True, backend="exec-stream", local_path=meta["local_path"], remote_path=path,
                   total_bytes=total, partial_path=remote_partial_path(path))
     if phase == "probe":
-        if data == b"D\n":
-            return _directory_probe(meta, "exec-stream")
-        match = re.fullmatch(rb"([01]) (-|[0-9]+) ([01])\n", data)
+        if windows:
+            if data == b"D\n":
+                return _directory_probe(meta, "exec-stream")
+            match = re.fullmatch(rb"([01]) (-|[0-9]+) ([01])\n", data)
+        else:
+            folder = re.fullmatch(rb"D ([0-9]+:[0-9]+)\n", data)
+            if folder:
+                return dict(_directory_probe(meta, "exec-stream"), directory_id=folder[1].decode("ascii"))
+            match = re.fullmatch(rb"([01]) (-|[0-9]+) ([01]) (-|[0-9]+:[0-9]+)\n", data)
         if not match:
             raise core.RelayError("Не удалось проверить назначение.")
-        target, part, parent = match.groups()
+        target, part, parent = match.group(1, 2, 3)
+        if not windows:
+            if (parent == b"0") != (match[4] == b"-"):
+                raise core.RelayError("Сервер не подтвердил каталог назначения.")
+            result["directory_id"] = match[4].decode("ascii")
         if parent == b"0" and not create_dirs:
             raise core.RelayError("Каталог назначения отсутствует. Укажите --create-dirs.")
         return dict(result, target_exists=target == b"1", parent_exists=parent == b"1",
                     partial_size=None if part == b"-" else int(part))
+    if not windows and phase == "begin":
+        created = re.fullmatch(rb"0 ([0-9]+:[0-9]+)\n", data)
+        if not created:
+            raise core.RelayError("Сервер не подтвердил создание файла в каталоге назначения.")
+        return dict(result, bytes_uploaded=0, directory_id=created[1].decode("ascii"))
     expected = {"begin": offset if resume else 0, "chunk": offset + len(content), "finish": total}[phase]
     if data != f"{expected}\n".encode("ascii"):
         raise core.RelayError("Сервер не подтвердил размер после записи.")
@@ -830,7 +870,7 @@ def upload_file_content(
             f"Размер локального файла {core.format_bytes(total_size)} превышает лимит "
             f"{core.format_bytes(max_size)}. Перезапустите daemon с большим --upload-max-size, если это безопасно."
         )
-    if not remote_path.strip() or remote_path.endswith("/") or "\x00" in remote_path:
+    if not remote_path.strip() or "\x00" in remote_path:
         raise core.RelayError("Удалённый путь должен указывать на допустимое имя файла.")
 
     backend = meta.get("backend")
@@ -839,8 +879,10 @@ def upload_file_content(
 
     def via_sftp(sftp):
         path = core.normalize_remote_sftp_path(remote_path)
-        if phase == "probe" and path.endswith("/"):
-            return _directory_probe(meta, "sftp")
+        if posixpath.basename(path) in ("", ".", ".."):
+            if phase == "probe":
+                return _directory_probe(meta, "sftp")
+            raise core.RelayError("Для записи требуется имя файла.")
         result = _sftp_upload(sftp, path, meta, content,
                               overwrite, create_dirs, timeout_seconds)
         return {**result, "backend": "sftp"}
@@ -875,7 +917,10 @@ def upload_file_content(
             except (OSError, EOFError, paramiko.SSHException) as exc:
                 raise core.RelayError("SFTP не подтвердил операцию. Проверьте состояние файла.") from exc
         try:
-            result = _exec_upload(client, remote_path, meta, content, overwrite, create_dirs, deadline)
+            if phase == "probe" and posixpath.basename(remote_path) in ("", ".", ".."):
+                result = _directory_probe(meta, "exec-stream")
+            else:
+                result = _exec_upload(client, remote_path, meta, content, overwrite, create_dirs, deadline)
         except _WindowsFinishRejected as exc:
             return {"ok": False, "upload_rejected": True, "protocol_error": str(exc)}
         except TimeoutError:
@@ -898,36 +943,16 @@ def _sftp_upload(sftp, remote_target, meta, content, overwrite, create_dirs, tim
     effective_timeout, _ = _effective_timeout(meta, timeout_seconds)
     _set_sftp_timeout(sftp, effective_timeout)
 
-    parent_exists = True
-    if phase == "probe":
-        try:
-            parent_attrs = _timed_call(meta, timeout_seconds, lambda: sftp.stat(remote_parent))
-            parent_mode = getattr(parent_attrs, "st_mode", 0)
-            if parent_mode and not stat.S_ISDIR(parent_mode):
-                raise core.RelayError("Удалённый родительский путь существует, но не является каталогом.")
-        except core.RelayError:
-            raise
-        except OSError as exc:
-            if create_dirs:
-                parent_exists = False
-            else:
-                raise core.RelayError(
-                    "Удалённый каталог назначения не существует. Укажите --create-dirs или создайте его вручную."
-                ) from exc
-    elif create_dirs:
+    parent = _optional_stat(sftp, remote_parent, meta, timeout_seconds)
+    if parent is None and create_dirs and phase == "begin":
         _ensure_remote_directory(sftp, remote_parent, meta, timeout_seconds)
-    else:
-        try:
-            parent_attrs = _timed_call(meta, timeout_seconds, lambda: sftp.stat(remote_parent))
-            parent_mode = getattr(parent_attrs, "st_mode", 0)
-            if parent_mode and not stat.S_ISDIR(parent_mode):
-                raise core.RelayError("Удалённый родительский путь существует, но не является каталогом.")
-        except core.RelayError:
-            raise
-        except OSError as exc:
-            raise core.RelayError(
-                "Удалённый каталог назначения не существует. Укажите --create-dirs или создайте его вручную."
-            ) from exc
+        parent = _optional_stat(sftp, remote_parent, meta, timeout_seconds)
+    parent_exists = parent is not None
+    if parent_exists:
+        if not stat.S_ISDIR(getattr(parent, "st_mode", 0) or 0):
+            raise core.RelayError("Удалённый родительский путь не является обычным каталогом.")
+    elif not (create_dirs and phase == "probe"):
+        raise core.RelayError("Удалённый каталог назначения не существует. Укажите --create-dirs.")
 
     target_exists, attrs = _remote_target_state(sftp, remote_target, meta, timeout_seconds)
     if attrs is not None and stat.S_ISDIR(getattr(attrs, "st_mode", 0) or 0):
@@ -959,7 +984,7 @@ def _sftp_upload(sftp, remote_target, meta, content, overwrite, create_dirs, tim
             _timed_call(meta, timeout_seconds, lambda: sftp.remove(partial))
         remote_file = None
         try:
-            remote_file = _timed_call(meta, timeout_seconds, lambda: sftp.open(partial, "wb"))
+            remote_file = _timed_call(meta, timeout_seconds, lambda: sftp.open(partial, "wx"))
             _timed_call(meta, timeout_seconds, remote_file.flush)
         except core.RelayError:
             raise
@@ -1001,6 +1026,9 @@ def _sftp_upload(sftp, remote_target, meta, content, overwrite, create_dirs, tim
         remote_file = None
         try:
             remote_file = _timed_call(meta, timeout_seconds, lambda: sftp.open(partial, "r+b"))
+            # Между проверкой пути и открытием файл могли заменить.
+            if _optional_stat_size(sftp, partial, meta, timeout_seconds) != offset:
+                raise core.RelayError("Частичный файл изменился перед записью.")
             remote_file.seek(offset)
             _timed_call(meta, timeout_seconds, lambda: remote_file.write(content))
             _timed_call(meta, timeout_seconds, remote_file.flush)
@@ -1039,6 +1067,8 @@ def _sftp_upload(sftp, remote_target, meta, content, overwrite, create_dirs, tim
     target_exists, _ = _remote_target_state(sftp, remote_target, meta, timeout_seconds)
     if target_exists and not overwrite:
         raise core.RelayError("Удалённый файл появился во время загрузки. Финальная замена не выполнена.")
+    if _optional_stat_size(sftp, partial, meta, timeout_seconds) != total_size:
+        raise core.RelayError("Частичный файл изменился перед публикацией.")
     try:
         if target_exists:
             try:
@@ -1062,8 +1092,8 @@ def _sftp_upload(sftp, remote_target, meta, content, overwrite, create_dirs, tim
     except OSError as exc:
         raise core.RelayError(f"Не удалось переименовать временный удалённый файл: {exc}") from exc
 
-    final_attrs = _timed_call(meta, timeout_seconds, lambda: _remote_stat_regular(sftp, remote_target))
-    final_size = int(getattr(final_attrs, "st_size", 0) or 0)
+    _, final_attrs = _remote_target_state(sftp, remote_target, meta, timeout_seconds)
+    final_size = getattr(final_attrs, "st_size", None)
     if final_size != total_size:
         raise core.RelayError(
             f"После финального переименования размер удалённого файла неожиданно равен {final_size}, ожидалось {total_size}."

@@ -61,8 +61,11 @@ class _RootedSFTPServer(paramiko.SFTPServerInterface):
     def _local(self, path: str) -> Path:
         normalized = posixpath.normpath("/" + str(path).replace("\\", "/").lstrip("/"))
         relative = PurePosixPath(normalized.lstrip("/"))
-        candidate = self.root.joinpath(*relative.parts).resolve(strict=False)
-        if candidate != self.root and self.root not in candidate.parents:
+        # Проверяем границы по раскрытому пути. Для lstat, rename и O_EXCL
+        # оставляем последний компонент без раскрытия символической ссылки.
+        candidate = self.root.joinpath(*relative.parts)
+        resolved = candidate.resolve(strict=False)
+        if resolved != self.root and self.root not in resolved.parents:
             raise PermissionError(errno.EACCES, "Выход за корень тестового SFTP запрещён", path)
         return candidate
 

@@ -729,6 +729,7 @@ def _upload_envelope(
     backend: str,
     windows: bool = False,
     detect_directory: bool = False,
+    directory_id: str | None = None,
     resume: bool = False,
     sha256: str | None = None,
 ) -> str:
@@ -740,6 +741,7 @@ def _upload_envelope(
         sha256=sha256,
         resume=resume,
         detect_directory=detect_directory,
+        directory_id=directory_id,
         phase=phase,
         total_size=total_size,
         idle_timeout=idle_timeout,
@@ -792,19 +794,30 @@ def upload_cmd(args: argparse.Namespace) -> int:
         started = time.monotonic()
         # Имя берём из аргумента, даже если исходный файл открыт по ссылке.
         source_name = Path(args.local_path).expanduser().name
-        normalized = remote_path.replace("\\", "/") if args.windows or backend == "sftp" else remote_path
-        explicit_dir = bool(normalized) and posixpath.basename(normalized) in ("", ".", "..")
-        if explicit_dir:
+        supports_folders = _version_tuple(session.get("version")) >= (0, 20, 0)
+        update_message = "Для отправки в папку обновите daemon до 0.20.0 или новее и перезапустите его."
+
+        def directory_syntax(path, method):
+            if args.windows or method == "sftp":
+                path = path.replace("\\", "/")
+            return bool(path) and posixpath.basename(path) in ("", ".", "..")
+
+        # Буквальный «\» внутри имени допустим только после выбора Linux exec.
+        explicit_dir = directory_syntax(remote_path, backend)
+        if explicit_dir and not supports_folders:
+            raise RelayError(update_message)
+        defer_name = explicit_dir and backend == "auto" and "\\" in source_name and not args.windows
+        if explicit_dir and not defer_name:
             remote_path = _upload_child(remote_path, source_name, windows=args.windows, backend=backend)
 
-        def probe_target(path, method, detect_directory, expected_connection=None):
+        def probe_target(path, method, detect_directory, expected_connection=None, directory_id=None):
             remaining = _transfer_remaining(started, total_timeout)
             result = _transfer_request(
                 session, "upload", idle_timeout=idle_timeout, remaining=remaining,
                 expected_upload_connection=expected_connection,
                 local_path=_upload_envelope(
                     source, phase="probe", backend=method, windows=args.windows,
-                    detect_directory=detect_directory, total_size=total_size,
+                    detect_directory=detect_directory, directory_id=directory_id, total_size=total_size,
                     idle_timeout=idle_timeout, remaining=remaining,
                 ),
                 content_b64="", remote_path=path, overwrite=bool(args.overwrite),
@@ -822,11 +835,20 @@ def upload_cmd(args: argparse.Namespace) -> int:
                 raise RelayError("В папке назначения уже есть каталог с именем файла.")
             return result, selected, connection
 
-        probe, backend, connection = probe_target(remote_path, backend, not explicit_dir)
+        probe, backend, connection = probe_target(remote_path, backend, not explicit_dir or defer_name)
         reason = " (сервер отклонил подсистему SFTP)" if probe.get("sftp_rejected") else ""
-        if probe.get("target_is_directory"):
+        # Старый daemon мог снять завершающий разделитель SFTP и вернуть
+        # успешный probe обычного файла. Такой ответ не разрешает запись.
+        if probe.get("target_is_directory") or directory_syntax(remote_path, backend):
+            if not supports_folders:
+                raise RelayError(update_message)
             remote_path = _upload_child(remote_path, source_name, windows=args.windows, backend=backend)
-            probe, backend, connection = probe_target(remote_path, backend, False, connection)
+            probe, backend, connection = probe_target(
+                remote_path, backend, False, connection, probe.get("directory_id"))
+        pin_directory = supports_folders and backend == "exec-stream" and not args.windows
+        directory_id = probe.get("directory_id")
+        if pin_directory and not directory_id:
+            raise RelayError("Демон не подтвердил каталог назначения. Обновите и перезапустите его.")
         print(f"Способ отправки: {backend}{reason}", flush=True)
         checksum = hashlib.sha256() if backend == "exec-stream" else None
         remote_partial = str(probe.get("partial_path") or "") or None
@@ -857,6 +879,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
                 source,
                 backend=backend,
                 windows=args.windows,
+                directory_id=directory_id,
                 phase="begin",
                 resume=args.resume,
                 offset=offset,
@@ -872,6 +895,11 @@ def upload_cmd(args: argparse.Namespace) -> int:
             create_dirs=bool(args.create_dirs),
         )
         remote_partial = str(begin.get("partial_path") or remote_partial or "") or None
+        if pin_directory:
+            actual = begin.get("directory_id")
+            if not actual or actual == "-" or directory_id not in ("-", actual):
+                raise RelayError("Изменился каталог назначения.")
+            directory_id = actual
         reporter = relay_transfers.ProgressPrinter(started=started, initial_offset=offset)
         if args.resume and begin.get("bytes_uploaded") != offset:
             raise RelayError("Daemon не подтвердил смещение докачки.")
@@ -899,6 +927,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
                         source,
                         backend=backend,
                         windows=args.windows,
+                        directory_id=directory_id,
                         phase="chunk",
                         total_size=total_size,
                         idle_timeout=idle_timeout,
@@ -936,6 +965,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
                 source,
                 backend=backend,
                 windows=args.windows,
+                directory_id=directory_id,
                 phase="finish",
                 sha256=checksum.hexdigest() if checksum is not None else None,
                 total_size=total_size,

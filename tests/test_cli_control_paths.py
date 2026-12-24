@@ -82,6 +82,25 @@ class CliControlPathTests(unittest.TestCase):
         with self.assertRaises(core.RelayError):
             child("folder", r"..\other", windows=False, backend="sftp")
 
+    def test_old_sftp_daemon_cannot_strip_directory_separator(self):
+        session = dict(self.session, version="0.19.0")
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "x"
+            source.write_bytes(b"new")
+            args = self.parser.parse_args(["upload", "--overwrite", str(source), "name\\"])
+            for exists in (False, True):
+                # Ответ 0.19 на «name\» совпадал с ответом на «name».
+                reply = dict(ok=True, backend="sftp", upload_connection="a", target_exists=exists,
+                             remote_path="name", partial_path=".name.ssh-relay.part", partial_size=None)
+                with self.subTest(exists=exists), patch.object(ssh_relay, "read_session", return_value=session), \
+                        patch.object(ssh_relay, "_transfer_request", return_value=reply) as send, \
+                        contextlib.redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(1, ssh_relay.upload_cmd(args))
+                    self.assertIn("перезапустите", errors.getvalue())
+                    send.assert_called_once()
+                    meta = ssh_relay.relay_transfers.decode_transfer_path(send.call_args.kwargs["local_path"])
+                    self.assertEqual("probe", meta["phase"])
+
     def test_upload_directory_pins_backend_and_connection(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "file"
