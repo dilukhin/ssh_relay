@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import io
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import ssh_relay
@@ -81,6 +84,78 @@ class CliControlPathTests(unittest.TestCase):
                 child("folder", name, windows=True, backend="exec-stream")
         with self.assertRaises(core.RelayError):
             child("folder", r"..\other", windows=False, backend="sftp")
+
+    @unittest.skipUnless(Path("/usr/lib/openssh/sftp-server").is_file(), "Нужен OpenSSH sftp-server.")
+    def test_openssh_upload_directory_components(self):
+        # Настоящий протокол SFTP через локальные каналы без сетевого доступа
+        # к файловой системе. В отличие от стенда с normpath сервер видит link/.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "remote"
+            regular = root / "regular"
+            sub = regular / "sub"
+            sub.mkdir(parents=True)
+            link = root / "link"
+            link.symlink_to(regular, target_is_directory=True)
+            source = Path(tmp) / "x"
+            source.write_bytes(b"new")
+
+            @contextlib.contextmanager
+            def channel(client, deadline):
+                with subprocess.Popen(["/usr/lib/openssh/sftp-server"], cwd=root,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as proc:
+                    yield SimpleNamespace(get_transport=lambda: None, get_name=lambda: "local",
+                                          invoke_subsystem=lambda name: self.assertEqual(name, "sftp"),
+                                          send=proc.stdin.write, recv=proc.stdout.read, close=proc.stdin.close)
+
+            def request(session, action, **payload):
+                self.assertEqual(action, "upload")
+                reply = core.upload_file_content(
+                    None, payload["local_path"], base64.b64decode(payload["content_b64"]), payload["remote_path"],
+                    overwrite=payload["overwrite"], create_dirs=payload["create_dirs"], max_size=1024, timeout_seconds=5)
+                return dict(reply, upload_connection="test")
+
+            def upload(method, path, *flags):
+                args = self.parser.parse_args(["upload", "--backend", method, *flags, str(source), path])
+                with patch.object(ssh_relay, "read_session", return_value=self.session), \
+                        patch.object(ssh_relay, "request_daemon", side_effect=request), \
+                        patch.object(ssh_relay.relay_transfers, "_transfer_channel", channel), \
+                        contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                    return ssh_relay.upload_cmd(args)
+
+            def tree():
+                return {p.relative_to(root): (os.readlink(p) if p.is_symlink() else
+                        p.read_bytes() if p.is_file() else None) for p in root.rglob("*")}
+
+            for method in ("auto", "sftp"):
+                for existing in (True, False):
+                    for folder in (regular, sub):
+                        if existing:
+                            (folder / "x").write_bytes(b"old")
+                        else:
+                            (folder / "x").unlink(missing_ok=True)
+                    for path in ("link", "link/", "link/.", r"link\.", "link/sub", "link/sub/", "link/sub/x"):
+                        with self.subTest(method=method, existing=existing, path=path):
+                            before = tree()
+                            result = upload(method, path, *(["--overwrite"] if existing else []))
+                            self.assertEqual(tree(), before)
+                            self.assertEqual(result, 1)
+                self.assertEqual(upload(method, "regular/.", "--overwrite"), 0)
+                self.assertEqual((regular / "x").read_bytes(), b"new")
+                link.unlink()
+                link.symlink_to(sub, target_is_directory=True)
+                for path in ("link/../added/", "link/../added/x", "missing/../added/",
+                             "missing/../added/x", "missing/deeper/../../added/"):
+                    with self.subTest(method=method, path=path):
+                        before = tree()
+                        result = upload(method, path, "--create-dirs")
+                        self.assertEqual(tree(), before)
+                        self.assertEqual(result, 1)
+                self.assertEqual(upload(method, "regular/sub/../added/", "--create-dirs"), 0)
+                self.assertEqual((regular / "added/x").read_bytes(), b"new")
+                (regular / "added/x").unlink()
+                (regular / "added").rmdir()
+                link.unlink()
+                link.symlink_to(regular, target_is_directory=True)
 
     def test_old_sftp_daemon_cannot_strip_directory_separator(self):
         session = dict(self.session, version="0.19.0")

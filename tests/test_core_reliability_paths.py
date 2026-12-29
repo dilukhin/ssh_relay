@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import io
 import stat
 import tempfile
@@ -378,27 +379,58 @@ class LegacySftpReliabilityTests(unittest.TestCase):
 
     def test_ensure_remote_directory_rejects_file_and_mkdir_failure(self) -> None:
         sftp = MagicMock()
-        sftp.stat.return_value = SimpleNamespace(st_mode=stat.S_IFREG | 0o644)
+        sftp.lstat.return_value = SimpleNamespace(st_mode=stat.S_IFREG | 0o644)
         with self.assertRaisesRegex(core.RelayError, "не является каталогом"):
             core.ensure_remote_directory(sftp, "/var/data")
 
         sftp = MagicMock()
-        sftp.stat.side_effect = OSError("missing")
+        sftp.lstat.side_effect = FileNotFoundError(errno.ENOENT, "missing")
         sftp.mkdir.side_effect = OSError("denied")
         with self.assertRaisesRegex(core.RelayError, "Не удалось создать удалённый каталог"):
             core.ensure_remote_directory(sftp, "/var/data")
 
+    def test_legacy_upload_rejects_ambiguous_parent_before_any_change(self) -> None:
+        for path, first in (("link/./x", "link"), ("link/sub/x", "link"),
+                            ("link/../added/x", "link"), ("missing/../added/x", "missing")):
+            with self.subTest(path=path):
+                client = MagicMock()
+                sftp = client.open_sftp.return_value
+                if first == "link":
+                    sftp.lstat.return_value = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)
+                else:
+                    sftp.lstat.side_effect = FileNotFoundError(errno.ENOENT, "missing")
+                with self.assertRaises(core.RelayError):
+                    LEGACY_UPLOAD(client, "x", b"new", path, overwrite=True, create_dirs=True,
+                                  max_size=1024, timeout_seconds=5)
+                sftp.lstat.assert_called_once_with(first)
+                sftp.mkdir.assert_not_called()
+                sftp.open.assert_not_called()
+                sftp.remove.assert_not_called()
+
+    def test_directory_created_concurrently_must_be_a_real_directory(self) -> None:
+        for race in (False, True):
+            with self.subTest(race=race):
+                sftp = MagicMock()
+                sftp.lstat.side_effect = [FileNotFoundError(errno.ENOENT, "missing"),
+                                          SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)]
+                if race:
+                    sftp.mkdir.side_effect = FileExistsError("exists")
+                with self.assertRaisesRegex(core.RelayError, "ссылка"):
+                    core.ensure_remote_directory(sftp, "new/sub")
+                sftp.mkdir.assert_called_once_with("new")
+
     def test_legacy_upload_parent_and_existing_target_errors_are_clear(self) -> None:
         client = MagicMock()
         sftp = MagicMock()
-        sftp.stat.side_effect = OSError("missing parent")
+        sftp.lstat.side_effect = FileNotFoundError(errno.ENOENT, "missing parent")
         client.open_sftp.return_value = sftp
         with self.assertRaisesRegex(core.RelayError, "каталог назначения не существует"):
             LEGACY_UPLOAD(client, "C:/file.bin", b"x", "/missing/file.bin", overwrite=False, create_dirs=False, max_size=1024, timeout_seconds=5)
         sftp.close.assert_called_once()
 
         sftp = MagicMock()
-        sftp.stat.side_effect = [SimpleNamespace(st_mode=stat.S_IFDIR | 0o755), SimpleNamespace(st_mode=stat.S_IFREG | 0o644)]
+        sftp.lstat.return_value = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755)
+        sftp.stat.return_value = SimpleNamespace(st_mode=stat.S_IFREG | 0o644)
         client.open_sftp.return_value = sftp
         with self.assertRaisesRegex(core.RelayError, "Удалённый файл уже существует"):
             LEGACY_UPLOAD(client, "C:/file.bin", b"x", "/existing/file.bin", overwrite=False, create_dirs=False, max_size=1024, timeout_seconds=5)
@@ -407,7 +439,8 @@ class LegacySftpReliabilityTests(unittest.TestCase):
     def test_legacy_upload_write_failure_attempts_partial_cleanup(self) -> None:
         client = MagicMock()
         sftp = MagicMock()
-        sftp.stat.side_effect = [SimpleNamespace(st_mode=stat.S_IFDIR | 0o755), OSError("target missing"), OSError("temporary missing")]
+        sftp.lstat.return_value = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755)
+        sftp.stat.side_effect = [OSError("target missing"), OSError("temporary missing")]
         sftp.open.return_value = _Writer(fail=True)
         client.open_sftp.return_value = sftp
         with patch.object(core, "remote_temporary_path", return_value="/remote/.file.tmp"):

@@ -24,6 +24,7 @@ import hashlib
 import ssh_relay_replay_cli as replay_cli
 import atexit
 import base64
+import errno
 import getpass
 import json
 import os
@@ -646,31 +647,48 @@ def remote_parent_directory(remote_path: str) -> str:
     return parent or "."
 
 
-def ensure_remote_directory(sftp: Any, remote_directory: str) -> None:
-    """Создаёт родительские каталоги на удалённой стороне через SFTP."""
-    if remote_directory in {"", "."}:
-        return
-    normalized = posixpath.normpath(remote_directory)
-    if normalized == "/":
-        return
-
-    current = "/" if normalized.startswith("/") else ""
-    for part in normalized.strip("/").split("/"):
-        if not part or part == ".":
-            continue
-        current = posixpath.join(current, part) if current else part
+def ensure_remote_directory(sftp: Any, remote_directory: str, *, create: bool = True,
+                            call=lambda operation: operation()) -> bool:
+    """Проверяет исходные компоненты SFTP по порядку. False означает отсутствие папки."""
+    def inspect(path):
         try:
-            attrs = sftp.stat(current)
-            mode = getattr(attrs, "st_mode", 0)
-            if mode and not stat.S_ISDIR(mode):
-                raise RelayError(f"Удалённый путь {current} существует, но не является каталогом.")
-        except RelayError:
-            raise
-        except OSError:
-            try:
-                sftp.mkdir(current)
-            except OSError as exc:
+            attrs = call(lambda: sftp.lstat(path))
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return False
+            raise RelayError("SFTP не подтвердил тип и наличие удалённого каталога.") from exc
+        mode = getattr(attrs, "st_mode", 0) or 0
+        if stat.S_ISLNK(mode):
+            raise RelayError("В пути назначения SFTP обнаружена символическая ссылка.")
+        if not stat.S_ISDIR(mode):
+            raise RelayError(f"Удалённый путь {path} не является каталогом.")
+        return True
+
+    if not remote_directory.strip("/"):
+        return inspect(remote_directory or ".")
+
+    # Не сворачиваем «..» и не обращаемся к «link/.» до проверки самого link.
+    # mkdir допустим только после последнего перехода к родительской папке.
+    for component in re.finditer(r"[^/]+", remote_directory):
+        current = remote_directory[:component.end()]
+        if inspect(current):
+            continue
+        if ".." in remote_directory[component.start():].split("/"):
+            raise RelayError("Переход через «..» требует существования всех предшествующих каталогов.")
+        if not create:
+            return False
+        if component.group() == ".":
+            raise RelayError("SFTP не подтвердил текущий каталог.")
+        try:
+            call(lambda path=current: sftp.mkdir(path))
+        except OSError as exc:
+            # При одновременном создании принимаем только обычный каталог.
+            if not inspect(current):
                 raise RelayError(f"Не удалось создать удалённый каталог: {current}") from exc
+        else:
+            if not inspect(current):
+                raise RelayError(f"SFTP не подтвердил создание каталога: {current}")
+    return True
 
 
 def remote_temporary_path(remote_path: str) -> str:
@@ -724,21 +742,10 @@ def upload_file_content(
         raise RelayError("Не удалось открыть SFTP-канал через активную SSH-сессию.") from exc
 
     sent = 0
+    temporary_created = False
     try:
-        if create_dirs:
-            ensure_remote_directory(sftp, remote_parent)
-        else:
-            try:
-                attrs = sftp.stat(remote_parent)
-                mode = getattr(attrs, "st_mode", 0)
-                if mode and not stat.S_ISDIR(mode):
-                    raise RelayError("Удалённый родительский путь существует, но не является каталогом.")
-            except RelayError:
-                raise
-            except OSError as exc:
-                raise RelayError(
-                    "Удалённый каталог назначения не существует. Укажите --create-dirs или создайте его вручную."
-                ) from exc
+        if not ensure_remote_directory(sftp, remote_parent, create=create_dirs):
+            raise RelayError("Удалённый каталог назначения не существует. Укажите --create-dirs.")
 
         try:
             existing = sftp.stat(remote_target)
@@ -762,7 +769,8 @@ def upload_file_content(
             raise RelayError("Временный удалённый файл уже существует. Повторите команду.")
 
         try:
-            with sftp.open(temporary, "wb") as remote_file:
+            with sftp.open(temporary, "wx") as remote_file:
+                temporary_created = True
                 for offset in range(0, local_size, BUFFER_SIZE):
                     chunk = content[offset:offset + BUFFER_SIZE]
                     sent += len(chunk)
@@ -806,6 +814,7 @@ def upload_file_content(
         else:
             sftp.rename(temporary, remote_target)
 
+        temporary_created = False
         return {
             "ok": True,
             "local_path": local_path,
@@ -814,7 +823,8 @@ def upload_file_content(
         }
     finally:
         try:
-            sftp.remove(temporary)
+            if temporary_created:
+                sftp.remove(temporary)
         except OSError:
             pass
         finally:

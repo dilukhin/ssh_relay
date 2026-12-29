@@ -15,6 +15,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import ssh_relay_transfers as transfers
+from ssh_relay_core import ensure_remote_directory
 
 
 class RelayError(Exception):
@@ -151,15 +152,6 @@ class FakeClient:
 def remote_parent_directory(path):
     stripped = path.rstrip("/")
     return posixpath.dirname(stripped) or "."
-
-
-def ensure_remote_directory(sftp, remote_directory):
-    if remote_directory in {"", ".", "/"}:
-        return
-    current = "/" if remote_directory.startswith("/") else ""
-    for part in remote_directory.strip("/").split("/"):
-        current = posixpath.join(current, part) if current else part
-        sftp.directories.add(current)
 
 
 def format_bytes(size):

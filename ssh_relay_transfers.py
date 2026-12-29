@@ -280,40 +280,6 @@ def _optional_stat_size(
     return size
 
 
-def _ensure_remote_directory(
-    sftp: Any,
-    remote_directory: str,
-    meta: dict[str, Any],
-    fallback_timeout: float,
-) -> None:
-    """Создаёт каталоги, не принимая SFTP timeout за отсутствие пути."""
-    core = _require_core()
-    if remote_directory in {"", "."}:
-        return
-    normalized = posixpath.normpath(remote_directory)
-    if normalized == "/":
-        return
-
-    current = "/" if normalized.startswith("/") else ""
-    for part in normalized.strip("/").split("/"):
-        if not part or part == ".":
-            continue
-        current = posixpath.join(current, part) if current else part
-        attrs = _optional_stat(sftp, current, meta, fallback_timeout)
-        if attrs is None:
-            try:
-                _timed_call(meta, fallback_timeout, lambda path=current: sftp.mkdir(path))
-            except OSError as exc:
-                # Папку мог одновременно создать другой процесс.
-                attrs = _optional_stat(sftp, current, meta, fallback_timeout)
-                if attrs is None:
-                    raise core.RelayError(f"Не удалось создать удалённый каталог: {current}") from exc
-            else:
-                continue
-        if not stat.S_ISDIR(getattr(attrs, "st_mode", 0) or 0):
-            raise core.RelayError(f"Удалённый путь {current} существует, но не является каталогом.")
-
-
 class _SubsystemRejected(Exception):
     """Конечный сервер ответил SSH_MSG_CHANNEL_FAILURE на запрос sftp."""
 
@@ -943,21 +909,20 @@ def _sftp_upload(sftp, remote_target, meta, content, overwrite, create_dirs, tim
     effective_timeout, _ = _effective_timeout(meta, timeout_seconds)
     _set_sftp_timeout(sftp, effective_timeout)
 
-    parent = _optional_stat(sftp, remote_parent, meta, timeout_seconds)
-    if parent is None and create_dirs and phase == "begin":
-        _ensure_remote_directory(sftp, remote_parent, meta, timeout_seconds)
-        parent = _optional_stat(sftp, remote_parent, meta, timeout_seconds)
-    parent_exists = parent is not None
+    parent_exists = core.ensure_remote_directory(
+        sftp, remote_parent, create=create_dirs and phase == "begin",
+        call=lambda operation: _timed_call(meta, timeout_seconds, operation),
+    )
     if parent_exists:
-        if not stat.S_ISDIR(getattr(parent, "st_mode", 0) or 0):
-            raise core.RelayError("Удалённый родительский путь не является обычным каталогом.")
-    elif not (create_dirs and phase == "probe"):
+        target_exists, attrs = _remote_target_state(sftp, remote_target, meta, timeout_seconds)
+        if attrs is not None and stat.S_ISDIR(getattr(attrs, "st_mode", 0) or 0):
+            return _directory_probe(meta, "sftp")
+        partial_size = _optional_stat_size(sftp, partial, meta, timeout_seconds)
+    elif create_dirs and phase == "probe":
+        # Не запрашиваем дочерние пути через непроверенный компонент.
+        target_exists, partial_size = False, None
+    else:
         raise core.RelayError("Удалённый каталог назначения не существует. Укажите --create-dirs.")
-
-    target_exists, attrs = _remote_target_state(sftp, remote_target, meta, timeout_seconds)
-    if attrs is not None and stat.S_ISDIR(getattr(attrs, "st_mode", 0) or 0):
-        return _directory_probe(meta, "sftp")
-    partial_size = _optional_stat_size(sftp, partial, meta, timeout_seconds)
 
     if phase == "probe":
         return {

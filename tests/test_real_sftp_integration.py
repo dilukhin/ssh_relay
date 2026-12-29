@@ -206,6 +206,41 @@ class RealSFTPIntegrationTests(unittest.TestCase):
                 self.assertEqual(b"old", target.read_bytes())
         self.assertEqual([], self.server.commands)
 
+    @unittest.skipIf(os.name == "nt", "Создание символических ссылок требует прав Windows.")
+    def test_sftp_rechecks_directory_before_begin(self):
+        folder = self.remote_root / "folder"
+        (folder / "sub").mkdir(parents=True)
+        other = self.remote_root / "other"
+        (other / "sub").mkdir(parents=True)
+        target = other / "sub" / "x"
+        target.write_bytes(b"old")
+
+        def send(phase, **options):
+            return core.request_daemon(
+                self.session, "upload", remote_path="folder/./sub/x", overwrite=True,
+                create_dirs=True, content_b64="", **options,
+                local_path=transfers.encode_transfer_path(
+                    "x", kind="upload", phase=phase, backend="sftp", total_size=3))
+
+        probe = send("probe")
+        self.assertTrue(probe["ok"])
+        folder.rename(self.remote_root / "original")
+        folder.symlink_to(other, target_is_directory=True)
+        checked = []
+        original = _RootedSFTPServer.lstat
+
+        def record(server, path):
+            checked.append(path)
+            return original(server, path)
+
+        with patch.object(_RootedSFTPServer, "lstat", record):
+            result = send("begin", expected_upload_connection=probe["upload_connection"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(["folder"], checked)
+        self.assertEqual(b"old", target.read_bytes())
+        self.assertEqual([target], list(target.parent.iterdir()))
+        self.assertEqual([], self.server.commands)
+
     def test_sftp_probe_errors_preserve_partial(self):
         source = self.local_root / "x"
         source.write_bytes(b"new")
