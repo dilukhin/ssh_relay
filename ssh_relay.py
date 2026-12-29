@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
-__version__ = "0.19.0"
+__version__ = "0.20.0"
 
 import argparse
 import base64
 import hashlib
 import json
 import os
+import posixpath
 import stat
 import sys
 import time
@@ -498,6 +499,29 @@ def _download_envelope(
     )
 
 
+def _download_target(local_path: str, remote_path: str, *, windows: bool, backend: str) -> Path:
+    if not local_path:
+        raise RelayError("Укажите локальный файл или папку.")
+    target = Path(local_path).expanduser().resolve(strict=False)
+    if target.is_dir() or os.path.basename(local_path) in ("", ".", ".."):
+        if windows or backend == "sftp":
+            remote_path = remote_path.replace("\\", "/")
+        name = posixpath.basename(remote_path)
+        if name in ("", ".", "..") or "\x00" in name:
+            raise RelayError("Не удалось определить имя удалённого файла.")
+        if os.name == "nt":
+            from ssh_relay_windows_transfer import valid_filename
+            if not valid_filename(name):
+                raise RelayError("Имя файла недопустимо в Windows. Задайте локальное имя явно.")
+        # Не разрешаем ссылку с подставленным именем за пределы выбранной папки.
+        target = target / name
+        if target.is_symlink() or getattr(target, "is_junction", lambda: False)():
+            raise RelayError("В папке назначения обнаружена ссылка с именем файла.")
+    if not target.name or target.is_dir():
+        raise RelayError("Локальный путь указывает на каталог, а не на файл.")
+    return target
+
+
 def download_cmd(args: argparse.Namespace) -> int:
     partial: Path | None = None
     try:
@@ -512,22 +536,29 @@ def download_cmd(args: argparse.Namespace) -> int:
             backend = "sftp"
         total_timeout = float(session.get("download_timeout", DEFAULT_DOWNLOAD_TIMEOUT))  # noqa: F405
         idle_timeout = float(args.idle_timeout)
-        target = Path(args.local_path).expanduser().resolve(strict=False)
-        if not target.name:
-            raise RelayError("Локальный путь должен указывать на файл, а не на корень диска или файловой системы.")  # noqa: F405
-        if target.exists() and target.is_dir():
-            raise RelayError("Локальный путь указывает на каталог, а не на файл.")  # noqa: F405
-        if target.exists() and not args.overwrite:
-            raise RelayError("Локальный файл уже существует. Укажите --overwrite для перезаписи.")  # noqa: F405
-        if args.create_dirs:
-            target.parent.mkdir(parents=True, exist_ok=True)
-        elif not target.parent.is_dir():
-            raise RelayError(  # noqa: F405
-                "Локальный каталог для сохранения не существует. Укажите --create-dirs или создайте его вручную."
-            )
 
-        partial = relay_transfers.local_partial_path(target)
-        offset = _partial_size(partial) if args.resume else 0
+        def prepare_target(method):
+            target = _download_target(args.local_path, args.remote_path, windows=args.windows, backend=method)
+            if target.exists() and not args.overwrite:
+                raise RelayError("Локальный файл уже существует. Укажите --overwrite для перезаписи.")  # noqa: F405
+            if args.create_dirs:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            elif not target.parent.is_dir():
+                raise RelayError(  # noqa: F405
+                    "Локальный каталог для сохранения не существует. Укажите --create-dirs или создайте его вручную."
+                )
+
+            return target, relay_transfers.local_partial_path(target)
+
+        # При auto обратная косая черта может оказаться частью имени на Linux
+        # или разделителем SFTP. Для --resume способ уже задан однозначно.
+        defer_target = backend == "auto" and not args.windows and "\\" in args.remote_path
+        if defer_target:
+            target = Path(args.local_path)
+            offset = 0
+        else:
+            target, partial = prepare_target(backend)
+            offset = _partial_size(partial) if args.resume else 0
         started = time.monotonic()
         remaining = _transfer_remaining(started, total_timeout)
         probe = _transfer_request(
@@ -555,6 +586,8 @@ def download_cmd(args: argparse.Namespace) -> int:
         if current_daemon and (not isinstance(download_connection, str) or not download_connection):
             raise RelayError("Daemon не подтвердил SSH-соединение для скачивания. Перезапустите daemon.")
         backend = selected
+        if defer_target:
+            target, partial = prepare_target(backend)
         reason = " (сервер отклонил подсистему SFTP)" if probe.get("sftp_rejected") else ""
         print(f"Способ скачивания: {backend}{reason}", flush=True)
         total_size = int(probe.get("total_bytes", 0))
@@ -695,6 +728,8 @@ def _upload_envelope(
     discard_partial: bool = False,
     backend: str,
     windows: bool = False,
+    detect_directory: bool = False,
+    directory_id: str | None = None,
     resume: bool = False,
     sha256: str | None = None,
 ) -> str:
@@ -705,6 +740,8 @@ def _upload_envelope(
         windows=windows,
         sha256=sha256,
         resume=resume,
+        detect_directory=detect_directory,
+        directory_id=directory_id,
         phase=phase,
         total_size=total_size,
         idle_timeout=idle_timeout,
@@ -714,9 +751,22 @@ def _upload_envelope(
     )
 
 
+def _upload_child(folder: str, name: str, *, windows: bool, backend: str) -> str:
+    if windows or backend == "sftp":
+        folder = folder.replace("\\", "/")
+    if name in ("", ".", "..") or ("\\" in name and (windows or backend != "exec-stream")):
+        raise RelayError("Имя исходного файла неоднозначно. Задайте удалённое имя явно.")
+    if windows:
+        from ssh_relay_windows_transfer import valid_filename
+        if not valid_filename(name):
+            raise RelayError("Имя файла недопустимо в Windows. Задайте удалённое имя явно.")
+    return posixpath.join(folder, name)
+
+
 def upload_cmd(args: argparse.Namespace) -> int:
     remote_partial: str | None = None
     finish_pending = False
+    remote_path = args.remote_path
     try:
         session_name = validate_session_name(args.name)  # noqa: F405
         session = read_session(session_name)  # noqa: F405
@@ -742,34 +792,63 @@ def upload_cmd(args: argparse.Namespace) -> int:
         total_timeout = float(session.get("upload_timeout", DEFAULT_UPLOAD_TIMEOUT))  # noqa: F405
         idle_timeout = float(args.idle_timeout)
         started = time.monotonic()
-        remaining = _transfer_remaining(started, total_timeout)
-        probe = _transfer_request(
-            session,
-            "upload",
-            idle_timeout=idle_timeout,
-            remaining=remaining,
-            local_path=_upload_envelope(
-                source,
-                phase="probe",
-                backend=backend,
-                windows=args.windows,
-                total_size=total_size,
-                idle_timeout=idle_timeout,
-                remaining=remaining,
-            ),
-            content_b64="",
-            remote_path=args.remote_path,
-            overwrite=bool(args.overwrite),
-            create_dirs=bool(args.create_dirs),
-        )
-        selected = probe.get("backend", "sftp")
-        if selected not in ("sftp", "exec-stream") or (backend != "auto" and selected != backend):
-            raise RelayError("Daemon подтвердил неожиданный способ отправки.")
-        connection = probe.get("upload_connection")
-        if current_daemon and (not isinstance(connection, str) or not connection):
-            raise RelayError("Daemon не подтвердил SSH-соединение для отправки. Перезапустите daemon.")
-        backend = selected
+        # Имя берём из аргумента, даже если исходный файл открыт по ссылке.
+        source_name = Path(args.local_path).expanduser().name
+        supports_folders = _version_tuple(session.get("version")) >= (0, 20, 0)
+        update_message = "Для отправки в папку обновите daemon до 0.20.0 или новее и перезапустите его."
+
+        def directory_syntax(path, method):
+            if args.windows or method == "sftp":
+                path = path.replace("\\", "/")
+            return bool(path) and posixpath.basename(path) in ("", ".", "..")
+
+        # Буквальный «\» внутри имени допустим только после выбора Linux exec.
+        explicit_dir = directory_syntax(remote_path, backend)
+        if explicit_dir and not supports_folders:
+            raise RelayError(update_message)
+        defer_name = explicit_dir and backend == "auto" and "\\" in source_name and not args.windows
+        if explicit_dir and not defer_name:
+            remote_path = _upload_child(remote_path, source_name, windows=args.windows, backend=backend)
+
+        def probe_target(path, method, detect_directory, expected_connection=None, directory_id=None):
+            remaining = _transfer_remaining(started, total_timeout)
+            result = _transfer_request(
+                session, "upload", idle_timeout=idle_timeout, remaining=remaining,
+                expected_upload_connection=expected_connection,
+                local_path=_upload_envelope(
+                    source, phase="probe", backend=method, windows=args.windows,
+                    detect_directory=detect_directory, directory_id=directory_id, total_size=total_size,
+                    idle_timeout=idle_timeout, remaining=remaining,
+                ),
+                content_b64="", remote_path=path, overwrite=bool(args.overwrite),
+                create_dirs=bool(args.create_dirs),
+            )
+            selected = result.get("backend", "sftp")
+            if selected not in ("sftp", "exec-stream") or (method != "auto" and selected != method):
+                raise RelayError("Daemon подтвердил неожиданный способ отправки.")
+            connection = result.get("upload_connection")
+            if current_daemon and (not isinstance(connection, str) or not connection):
+                raise RelayError("Daemon не подтвердил SSH-соединение для отправки. Перезапустите daemon.")
+            if expected_connection is not None and connection != expected_connection:
+                raise RelayError("SSH-соединение изменилось при проверке папки.")
+            if not detect_directory and result.get("target_is_directory"):
+                raise RelayError("В папке назначения уже есть каталог с именем файла.")
+            return result, selected, connection
+
+        probe, backend, connection = probe_target(remote_path, backend, not explicit_dir or defer_name)
         reason = " (сервер отклонил подсистему SFTP)" if probe.get("sftp_rejected") else ""
+        # Старый daemon мог снять завершающий разделитель SFTP и вернуть
+        # успешный probe обычного файла. Такой ответ не разрешает запись.
+        if probe.get("target_is_directory") or directory_syntax(remote_path, backend):
+            if not supports_folders:
+                raise RelayError(update_message)
+            remote_path = _upload_child(remote_path, source_name, windows=args.windows, backend=backend)
+            probe, backend, connection = probe_target(
+                remote_path, backend, False, connection, probe.get("directory_id"))
+        pin_directory = supports_folders and backend == "exec-stream" and not args.windows
+        directory_id = probe.get("directory_id")
+        if pin_directory and not directory_id:
+            raise RelayError("Демон не подтвердил каталог назначения. Обновите и перезапустите его.")
         print(f"Способ отправки: {backend}{reason}", flush=True)
         checksum = hashlib.sha256() if backend == "exec-stream" else None
         remote_partial = str(probe.get("partial_path") or "") or None
@@ -800,6 +879,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
                 source,
                 backend=backend,
                 windows=args.windows,
+                directory_id=directory_id,
                 phase="begin",
                 resume=args.resume,
                 offset=offset,
@@ -810,11 +890,16 @@ def upload_cmd(args: argparse.Namespace) -> int:
                 discard_partial=bool(args.discard_partial),
             ),
             content_b64="",
-            remote_path=args.remote_path,
+            remote_path=remote_path,
             overwrite=bool(args.overwrite),
             create_dirs=bool(args.create_dirs),
         )
         remote_partial = str(begin.get("partial_path") or remote_partial or "") or None
+        if pin_directory:
+            actual = begin.get("directory_id")
+            if not actual or actual == "-" or directory_id not in ("-", actual):
+                raise RelayError("Изменился каталог назначения.")
+            directory_id = actual
         reporter = relay_transfers.ProgressPrinter(started=started, initial_offset=offset)
         if args.resume and begin.get("bytes_uploaded") != offset:
             raise RelayError("Daemon не подтвердил смещение докачки.")
@@ -842,6 +927,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
                         source,
                         backend=backend,
                         windows=args.windows,
+                        directory_id=directory_id,
                         phase="chunk",
                         total_size=total_size,
                         idle_timeout=idle_timeout,
@@ -849,7 +935,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
                         offset=offset,
                     ),
                     content_b64=base64.b64encode(chunk).decode("ascii"),
-                    remote_path=args.remote_path,
+                    remote_path=remote_path,
                     overwrite=bool(args.overwrite),
                     create_dirs=bool(args.create_dirs),
                 )
@@ -879,6 +965,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
                 source,
                 backend=backend,
                 windows=args.windows,
+                directory_id=directory_id,
                 phase="finish",
                 sha256=checksum.hexdigest() if checksum is not None else None,
                 total_size=total_size,
@@ -887,7 +974,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
                 offset=offset,
             ),
             content_b64="",
-            remote_path=args.remote_path,
+            remote_path=remote_path,
             overwrite=bool(args.overwrite),
             create_dirs=bool(args.create_dirs),
         )
@@ -898,7 +985,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
         reporter.maybe_print(total_size, total_size, force=True)
         print(f"Загружено: {format_bytes(total_size)}")  # noqa: F405
         print(f"Локальный файл: {source}")
-        print(f"Удалённый файл: {finish.get('remote_path', args.remote_path)}")
+        print(f"Удалённый файл: {finish.get('remote_path', remote_path)}")
         return 0
     except KeyboardInterrupt:
         print("Клиент прерван по Ctrl+C.", file=sys.stderr)
@@ -914,7 +1001,7 @@ def upload_cmd(args: argparse.Namespace) -> int:
               "или ещё выполняется. Не повторяйте upload для проверки.", file=sys.stderr)
     if remote_partial or finish_pending:
         partial_name = remote_partial or ".ssh-relay.part"
-        print(f"Без записи проверьте назначение {args.remote_path} и частичный файл {partial_name}. "
+        print(f"Без записи проверьте назначение {remote_path} и частичный файл {partial_name}. "
               "Сравните размеры и SHA-256 с исходным файлом или его соответствующей частью.",
               file=sys.stderr)
     return exit_code
