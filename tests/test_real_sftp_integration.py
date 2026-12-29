@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -176,6 +177,72 @@ class RealSFTPIntegrationTests(unittest.TestCase):
     def payload() -> bytes:
         # Чуть больше 1 МиБ, чтобы новый transfer-протокол выполнил минимум два чанка.
         return bytes(range(256)) * 4097 + b"ssh-relay-real-sftp-tail"
+
+    def legacy_upload(self, path, *, overwrite):
+        # Обычный local_path выбирает одноразовый upload без служебных параметров.
+        return core.request_daemon(self.session, "upload", local_path="x", remote_path=path,
+                                   content_b64=base64.b64encode(b"new").decode("ascii"),
+                                   overwrite=overwrite, create_dirs=False)
+
+    def test_legacy_upload_requires_explicit_filename(self):
+        folder = self.remote_root / "regular"
+        folder.mkdir()
+        target = folder / "x"
+        for suffix in ("/", "\\", "/\\"):
+            for existing in (False, True):
+                with self.subTest(suffix=suffix, existing=existing):
+                    target.unlink(missing_ok=True)
+                    if existing:
+                        target.write_bytes(b"old")
+                    result = self.legacy_upload("regular/x" + suffix, overwrite=existing)
+                    self.assertEqual({"x": b"old"} if existing else {},
+                                     {p.name: p.read_bytes() for p in folder.iterdir()})
+                    self.assertFalse(result["ok"])
+        target.unlink(missing_ok=True)
+        for overwrite in (False, True):
+            if overwrite:
+                target.write_bytes(b"old")
+            self.assertTrue(self.legacy_upload(r"regular\x", overwrite=overwrite)["ok"])
+            self.assertEqual(b"new", target.read_bytes())
+        self.assertEqual([], self.server.commands)
+
+    def test_legacy_upload_never_deletes_target_or_retries_rename(self):
+        target = self.remote_root / "x"
+        replace = _RootedSFTPServer.posix_rename
+        remove = _RootedSFTPServer.remove
+        for lost_reply in (False, True):
+            with self.subTest(lost_reply=lost_reply):
+                target.write_bytes(b"old")
+                removed = []
+
+                def record_remove(server, path):
+                    removed.append(path)
+                    return remove(server, path)
+
+                def unconfirmed(server, source, dest):
+                    if lost_reply:
+                        # Замена произошла, но вместо подтверждения клиент получил ошибку.
+                        replace(server, source, dest)
+                    return paramiko.SFTP_FAILURE
+
+                with patch.object(_RootedSFTPServer, "remove", record_remove), \
+                        patch.object(_RootedSFTPServer, "posix_rename", autospec=True,
+                                     side_effect=unconfirmed) as atomic, \
+                        patch.object(_RootedSFTPServer, "rename", return_value=paramiko.SFTP_PERMISSION_DENIED) as rename:
+                    result = self.legacy_upload("x", overwrite=True)
+                self.assertFalse(result["ok"])
+                self.assertIn("не подтвердил переименование", result["protocol_error"])
+                self.assertNotIn("x", removed)
+                atomic.assert_called_once()
+                rename.assert_not_called()
+                self.assertEqual([target], list(self.remote_root.iterdir()))
+                self.assertEqual(b"new" if lost_reply else b"old", target.read_bytes())
+        target.unlink()
+        with patch.object(_RootedSFTPServer, "posix_rename", return_value=paramiko.SFTP_OP_UNSUPPORTED) as atomic:
+            self.assertTrue(self.legacy_upload("x", overwrite=True)["ok"])
+            atomic.assert_not_called()
+        self.assertEqual(b"new", target.read_bytes())
+        self.assertEqual([], self.server.commands)
 
     def test_sftp_auto_directory_syntax_and_legacy_requests(self):
         source = self.local_root / "x"

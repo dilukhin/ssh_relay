@@ -702,6 +702,22 @@ def remote_temporary_path(remote_path: str) -> str:
     return posixpath.join(parent, temporary_name)
 
 
+def _upload_target_exists(sftp: Any, path: str) -> bool:
+    """Проверяет цель одноразовой загрузки без перехода по ссылке."""
+    try:
+        attrs = sftp.lstat(path)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return False
+        raise RelayError("SFTP не подтвердил тип и наличие удалённого файла.") from exc
+    mode = getattr(attrs, "st_mode", 0) or 0
+    if stat.S_ISDIR(mode):
+        raise RelayError("Удалённый путь указывает на каталог, а не на файл.")
+    if not stat.S_ISREG(mode):
+        raise RelayError("Удалённый путь не указывает на обычный файл.")
+    return True
+
+
 def upload_file_content(
     client: Any,
     local_path: str,
@@ -718,7 +734,8 @@ def upload_file_content(
         raise RelayError("Передан пустой путь локального файла.")
     if not remote_path.strip():
         raise RelayError("Передан пустой путь удалённого файла.")
-    if remote_path.endswith("/"):
+    remote_target = normalize_remote_sftp_path(remote_path)
+    if remote_target.endswith("/"):
         raise RelayError("Удалённый путь должен указывать на файл, а не на каталог.")
     if "\x00" in remote_path:
         raise RelayError("Удалённый путь содержит недопустимый нулевой символ.")
@@ -731,7 +748,6 @@ def upload_file_content(
             "если это безопасно."
         )
 
-    remote_target = normalize_remote_sftp_path(remote_path).rstrip("/")
     remote_parent = remote_parent_directory(remote_target)
     temporary = remote_temporary_path(remote_target)
     started = time.monotonic()
@@ -747,26 +763,8 @@ def upload_file_content(
         if not ensure_remote_directory(sftp, remote_parent, create=create_dirs):
             raise RelayError("Удалённый каталог назначения не существует. Укажите --create-dirs.")
 
-        try:
-            existing = sftp.stat(remote_target)
-            mode = getattr(existing, "st_mode", 0)
-            if mode and stat.S_ISDIR(mode):
-                raise RelayError("Удалённый путь указывает на каталог, а не на файл.")
-            if mode and not stat.S_ISREG(mode):
-                raise RelayError("Удалённый путь существует, но не является обычным файлом.")
-            if not overwrite:
-                raise RelayError("Удалённый файл уже существует. Укажите --overwrite для перезаписи.")
-        except RelayError:
-            raise
-        except OSError:
-            pass
-
-        try:
-            sftp.stat(temporary)
-        except OSError:
-            pass
-        else:
-            raise RelayError("Временный удалённый файл уже существует. Повторите команду.")
+        if _upload_target_exists(sftp, remote_target) and not overwrite:
+            raise RelayError("Удалённый файл уже существует. Укажите --overwrite для перезаписи.")
 
         try:
             with sftp.open(temporary, "wx") as remote_file:
@@ -788,31 +786,21 @@ def upload_file_content(
         except OSError as exc:
             raise RelayError(f"Ошибка при чтении или загрузке файла: {exc}") from exc
 
-        try:
-            sftp.stat(remote_target)
-            target_exists = True
-        except OSError:
-            target_exists = False
+        target_exists = _upload_target_exists(sftp, remote_target)
         if target_exists and not overwrite:
             raise RelayError("Удалённый файл появился во время загрузки. Повторите команду с --overwrite при необходимости.")
 
-        if overwrite:
-            try:
-                sftp.posix_rename(temporary, remote_target)
-            except AttributeError:
-                try:
-                    sftp.remove(remote_target)
-                except OSError:
-                    pass
-                sftp.rename(temporary, remote_target)
-            except OSError:
-                try:
-                    sftp.remove(remote_target)
-                except OSError:
-                    pass
-                sftp.rename(temporary, remote_target)
-        else:
-            sftp.rename(temporary, remote_target)
+        # После потери ответа замена уже могла состояться. Не удаляем цель
+        # и не повторяем операцию другим способом.
+        rename = getattr(sftp, "posix_rename", None) if target_exists else sftp.rename
+        if not callable(rename):
+            raise RelayError("SFTP не поддерживает безопасную замену существующего файла.")
+        try:
+            rename(temporary, remote_target)
+        except Exception as exc:
+            raise RelayError(
+                "SFTP не подтвердил переименование. Проверьте файл назначения перед повторной отправкой."
+            ) from exc
 
         temporary_created = False
         return {
