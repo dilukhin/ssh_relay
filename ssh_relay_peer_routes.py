@@ -109,7 +109,7 @@ class RouteWithdrawn(ValueError):
 
 
 class OfferUnavailable(Exception):
-    """Потеря транспорта во время получения объявления."""
+    """Временный сбой SSH или получения объявления."""
 
 
 def known_fingerprints(primary, host, port):
@@ -177,21 +177,34 @@ class PeerRoutes:
                     r["forward_port"], key, None, False, r["sha256"])))
         return sorted(choices, key=lambda pair: pair[0] != last)
 
-    def connected(self, client, choice):
+    def connected(self, client, choice, *, probe_timeout=10):
         import paramiko
 
-        try:
-            offer = read_offer(client)
-        except (EOFError, ConnectionError, TimeoutError, paramiko.SSHException) as exc:
-            raise OfferUnavailable("Обрыв при чтении списка VPS.") from exc
-        except Exception as exc:
-            transport = client.get_transport() if hasattr(client, "get_transport") else None
-            if transport is not None and not transport.is_active():
-                raise OfferUnavailable("Соединение с ПК потеряно.") from exc
-            raise
+        offer = None
+        if self.mode != "ignore":
+            try:
+                offer = read_offer(client)
+            except Exception as exc:
+                # intermediary_identity проверяет активность и аутентификацию
+                # обоих SSH-соединений, в том числе после закрытия канала SFTP.
+                if not client.intermediary_identity():
+                    raise OfferUnavailable("Потеряно SSH-соединение при чтении списка VPS.") from exc
+                if isinstance(exc, transfers.SFTPHandshakeClosed):
+                    if self.mode is not None or choice != "primary":
+                        raise OfferUnavailable("Канал SFTP закрыт до согласования версии для списка VPS.") from exc
+                    if not client.check_reply(probe_timeout):
+                        raise OfferUnavailable("Нет ответа SSH после закрытия канала SFTP.") from exc
+                    # Явный маршрут не зависит от поддержки объявлений.
+                    # None оставляет прежний список и историю ключей на месте.
+                elif isinstance(exc, TimeoutError):
+                    raise OfferUnavailable("Истёк срок чтения списка VPS по SFTP.") from exc
+                elif isinstance(exc, (EOFError, ConnectionError, paramiko.SSHException)):
+                    raise OfferUnavailable("Обрыв при чтении списка VPS по SFTP.") from exc
+                else:
+                    raise
         identity = client.intermediary_identity()
         if not identity:
-            raise OfferUnavailable("Посредник недоступен при проверке списка.")
+            raise OfferUnavailable("Нет подтверждённого SSH-соединения через посредника.")
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             routes, history, _ = self.snapshot(db)
@@ -207,7 +220,7 @@ class PeerRoutes:
                 raise RouteWithdrawn("Разрешение на выбранный маршрут изменилось во время подключения.")
             actual = identity["remote_host_key_sha256"]
             history.setdefault(addr, actual)
-            if offer is not None and self.mode != "ignore":
+            if offer is not None:
                 for r in offer:
                     address = endpoint(r["host"], r["port"])
                     previous = {history.get(address), history.get("id:" + r["id"])}

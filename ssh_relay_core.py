@@ -1039,16 +1039,16 @@ def daemon(args: argparse.Namespace) -> int:
                     errors.append(f"{candidate.host}:{candidate.port} ({exc})")
                     continue
                 try:
-                    peers.connected(connected, choice)
+                    peers.connected(connected, choice, probe_timeout=SSH_PROBE_TIMEOUT)
                 except (OfferUnavailable, RouteWithdrawn) as exc:
                     connected.close()
                     errors.append(f"{candidate.host}:{candidate.port} ({exc})")
                     if isinstance(exc, RouteWithdrawn):
                         choices = peers.candidates()
                     continue
-                except Exception:
+                except Exception as exc:
                     connected.close()
-                    raise
+                    raise RelayError(f"Ошибка чтения или проверки списка VPS: {exc}") from exc
                 return connected
             raise RelayError("Недоступен SSH-маршрут через обратный порт: " + "; ".join(errors))
         new_client = paramiko.SSHClient()
@@ -1086,6 +1086,8 @@ def daemon(args: argparse.Namespace) -> int:
         via_password = None
         via_passphrase = None
         print(f"Не удалось установить SSH-соединение: {exc}", file=sys.stderr)
+        if peers is not None:
+            return 1
         if identity_file:
             print(
                 "Проверьте доступность сервера, файл ключа или сертификата, его passphrase "
@@ -2090,7 +2092,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Путь к проверенному файлу known_hosts; по умолчанию используется ~/.ssh/known_hosts.",
     )
     daemon_parser.add_argument("--peer-routes", choices=("accept", "ignore"),
-                               help="Принять или пропустить предложение резервных VPS конечного ПК.")
+                               help="accept — принять список резервных VPS, ignore — не запрашивать его по SFTP.")
     daemon_parser.add_argument("--peer-login", nargs=4, action="append", metavar=("HOST", "PORT", "USER", "KEY"),
                                help="Местные данные входа для конкретного резервного VPS. Допускается повторение.")
     daemon_parser.add_argument("--confirm-peer-key", nargs=3, action="append", metavar=("ID", "OLD", "NEW"),

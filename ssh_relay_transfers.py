@@ -280,6 +280,10 @@ def _optional_stat_size(
     return size
 
 
+class SFTPHandshakeClosed(EOFError):
+    """Отдельный канал закрыт до ответа SFTP VERSION."""
+
+
 class _SubsystemRejected(Exception):
     """Конечный сервер ответил SSH_MSG_CHANNEL_FAILURE на запрос sftp."""
 
@@ -344,8 +348,24 @@ def read_optional_sftp_file(client: Any, path: str, limit: int) -> bytes | None:
 
     try:
         with _transfer_channel(client, time.monotonic() + 10) as channel:
-            _request_sftp(channel, detect_rejection=True)
-            with paramiko.SFTPClient(channel) as sftp:
+            try:
+                _request_sftp(channel, detect_rejection=True)
+                session = paramiko.SFTPClient(channel)
+            except EOFError as exc:
+                raise SFTPHandshakeClosed from exc
+            except paramiko.SSHException as exc:
+                # Paramiko оборачивает EOF при согласовании версии в SSHException.
+                # При CLOSE до подтверждения подсистемы EOF ещё не возникает.
+                if (isinstance(exc.__cause__ or exc.__context__, EOFError)
+                        or (channel.closed and str(exc) == "Channel closed.")):
+                    raise SFTPHandshakeClosed from exc
+                raise
+            except OSError as exc:
+                # CLOSE между подтверждением подсистемы и отправкой INIT.
+                if channel.closed and str(exc) == "Socket is closed":
+                    raise SFTPHandshakeClosed from exc
+                raise
+            with session as sftp:
                 try:
                     stream = sftp.open(path, "rb")
                 except FileNotFoundError:

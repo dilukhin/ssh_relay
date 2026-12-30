@@ -39,6 +39,55 @@ class PeerPolicyTests(unittest.TestCase):
             p.connected(self.client, "primary")
         return p
 
+    def test_ignore_skips_read_and_rechecks_route(self):
+        self.args.peer_login = [["b.example", "22", "local-user", "local-key"]]
+        self.exchange([self.b], "accept")
+        manager = self.exchange(None, "ignore")
+        candidate = dict(manager.candidates())["peer:B"]
+        connecting = SimpleNamespace(route=candidate, intermediary_identity=lambda: {
+            "remote_host_key_sha256": self.b["sha256"]})
+        with patch.object(peers, "read_offer") as read:
+            manager.connected(self.client, "primary")
+            manager.connected(connecting, "peer:B")
+            read.assert_not_called()
+        self.exchange([], "accept")
+        with patch.object(peers, "read_offer") as read, self.assertRaises(peers.RouteWithdrawn):
+            manager.connected(connecting, "peer:B")
+        read.assert_not_called()
+
+    def test_handshake_eof_requires_live_primary_and_preserves_history(self):
+        manager = self.exchange([self.a], "accept")
+        manager.mode = None
+        with patch.object(peers, "read_offer", side_effect=peers.transfers.SFTPHandshakeClosed):
+            self.client.check_reply = lambda timeout: False
+            with self.assertRaisesRegex(peers.OfferUnavailable, "Нет ответа SSH"):
+                manager.connected(self.client, "primary")
+            self.client.check_reply = lambda timeout: True
+            manager.connected(self.client, "primary")
+            with self.assertRaises(peers.OfferUnavailable):
+                manager.connected(self.client, "peer:A")
+        self.exchange([self.a])
+        with self.assertRaisesRegex(ValueError, "Смена ключа"):
+            self.exchange([dict(self.a, sha256=digest("new"))], "accept")
+
+    def test_closed_channel_is_distinct_from_protocol_error(self):
+        from contextlib import nullcontext
+        import paramiko
+
+        transfers = peers.transfers
+        channel = SimpleNamespace(closed=True)
+        for request_error, init_error, expected in (
+            (paramiko.SSHException("Channel closed."), None, transfers.SFTPHandshakeClosed),
+            (None, OSError("Socket is closed"), transfers.SFTPHandshakeClosed),
+            (None, paramiko.SSHException("Incompatible sftp protocol"), paramiko.SSHException),
+            (TimeoutError(), None, TimeoutError),
+        ):
+            with self.subTest(request=request_error, init=init_error), patch.object(
+                    transfers, "_transfer_channel", return_value=nullcontext(channel)), patch.object(
+                    transfers, "_request_sftp", side_effect=request_error), patch.object(
+                    paramiko, "SFTPClient", side_effect=init_error), self.assertRaises(expected):
+                peers.read_offer(self.client)
+
     def test_operator_decisions_persist(self):
         with self.assertRaisesRegex(ValueError, "добавлен A"):
             self.exchange([self.a, self.b])
