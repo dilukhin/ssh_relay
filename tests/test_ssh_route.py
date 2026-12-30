@@ -198,6 +198,9 @@ if paramiko is not None:
                     self.process = None
 
         def test_reconnect_both_hops_and_stop_preserves_independent_tunnel(self):
+            self.exercise_reconnect()
+
+        def exercise_reconnect(self):
             self.start_daemon()
             before = self.status()["verified_identity"]
             self.forward.drop_relay_connections()
@@ -214,6 +217,35 @@ if paramiko is not None:
             self.assertTrue(self.forward.reverse_client.get_transport().is_active())
             self.start_daemon()
             self.assertTrue(self.exec("test:real-success")["ok"])
+
+        def test_channel_eof_before_sftp_version(self):
+            attempts = []
+
+            def close_before_version(handler, name, transport, channel):
+                channel.settimeout(3)
+                attempts.append(channel.recv(9))
+                channel.close()
+
+            with patch.object(paramiko.SFTPServer, "start_subsystem", close_before_version):
+                self.start_daemon()
+                self.assertEqual("connected", self.status()["ssh_status"])
+                result = self.exec("hostname")
+                self.assertEqual(0, result["exit_code"])
+                self.assertEqual("executed:hostname\n", result["stdout"])
+                self.stop_daemon()
+                self.assertEqual(1, len(attempts))
+
+                self.overrides["SSH_RELAY_TEST_PEER_OPTIONS"] = '["--peer-routes=accept"]'
+                process = self.start_daemon(expect_session=False)
+                _, stderr = process.communicate(timeout=10)
+                self.assertEqual(1, process.returncode)
+                self.assertIn("Канал SFTP закрыт", stderr)
+                self.assertNotIn("Проверьте доступность", stderr)
+                self.assertEqual(2, len(attempts))
+
+                self.overrides["SSH_RELAY_TEST_PEER_OPTIONS"] = '["--peer-routes=ignore"]'
+                self.exercise_reconnect()
+                self.assertEqual(2, len(attempts))
 
         def test_offer_requires_decision_before_remote_commands(self):
             path = self.remote_root / ".tunnelctl-peer-routes-v1.json"
