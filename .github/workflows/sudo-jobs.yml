@@ -19,6 +19,9 @@ jobs:
         os: [ubuntu-22.04, ubuntu-24.04]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -40,8 +43,29 @@ jobs:
       - name: Выполнить настоящую установку пакета через SSH, sudo и systemd
         env:
           SSH_RELAY_SUDO_JOB_E2E: '1'
-          SSH_RELAY_SOURCE_SHA: ${{ github.sha }}
+          SSH_RELAY_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: python tests/test_sudo_job_e2e.py
+      - name: Получить адаптер agent-safe для проверки допуска
+        uses: actions/checkout@v4
+        with:
+          repository: dilukhin/agent-safe
+          ref: 032cd02856c6ac076853042b785904b95a72adaf
+          path: _deps/agent-safe
+          persist-credentials: false
+      - name: Получить испытательный механизм подтверждения
+        uses: actions/checkout@v4
+        with:
+          repository: dilukhin/opencode_permissions
+          ref: 00c4314e745b448b480e3038fd45e5364e4d00d4
+          path: _deps/opencode_permissions
+          persist-credentials: false
+      - name: Проверить однократное подтверждение, потерю ответа и отдельную отмену
+        env:
+          SSH_RELAY_SUDO_JOB_E2E: '1'
+          SSH_RELAY_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PYTHONPATH: _deps/agent-safe/src:_deps/opencode_permissions/tests/opencode_2_0_23
+          PYTHONIOENCODING: utf-8
+        run: python tests/ci/owner_job_acceptance.py
 
   windows-ubuntu-vm:
     name: Windows → Ubuntu ${{ matrix.release }} VM
