@@ -7,6 +7,7 @@ import io
 import json
 import tempfile
 import time
+import threading
 import types
 import unittest
 from contextlib import redirect_stderr
@@ -195,6 +196,46 @@ class SessionSafetyTests(unittest.TestCase):
             self.assertIsNone(restored_again)
             data = json.loads(core.session_file_path("default").read_text(encoding="utf-8"))
             self.assertEqual("new-token", data["auth_token"])
+
+    def test_stop_during_restore_never_republishes_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            core, calls = self.make_core(Path(tmp))
+            inside, resume, done = (threading.Event() for _ in range(3))
+            stopping, stopped = threading.Event(), threading.Event()
+            original = session_safety.restore_session_file_if_missing
+
+            def delayed(*args):
+                inside.set()
+                resume.wait(3)
+                try:
+                    return original(*args)
+                finally:
+                    done.set()
+
+            def remove():
+                stopping.set()
+                core.remove_session_file("default", "token")
+                stopped.set()
+
+            with patch.object(session_safety, "SESSION_GUARD_INTERVAL", 0.01), patch.object(
+                session_safety, "restore_session_file_if_missing", delayed
+            ):
+                session_safety.install(core)
+                path = core.write_session("default", {"name": "default", "auth_token": "token"})
+                self.assertTrue(inside.wait(2))
+                thread = threading.Thread(target=remove)
+                thread.start()
+                try:
+                    self.assertTrue(stopping.wait(2))
+                    # Без синхронизации удаление успевает завершиться до восстановления.
+                    stopped.wait(0.2)
+                finally:
+                    resume.set()
+                    thread.join(3)
+                self.assertTrue(done.wait(2))
+                self.assertTrue(stopped.is_set())
+                self.assertEqual(calls["remove"], [("default", "token")])
+                self.assertFalse(path.exists())
 
     def test_write_starts_guard_and_restores_deleted_file(self):
         with tempfile.TemporaryDirectory() as tmp:
