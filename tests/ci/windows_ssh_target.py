@@ -73,6 +73,15 @@ def verify_windows_jobs(cli, via, generation, env, restart, direct_hosts, port):
             with sftp.open("ssh_relay_jobs/job.cmd", "wb") as file:
                 file.write(('@echo off\r\n"' + sys.executable + '" -I "' +
                             env["RELAY_WINDOWS_WORKER"] + '" %*\r\n').encode("ascii"))
+            with sftp.open("ssh_relay_jobs/gui_console.py", "wb") as file:
+                file.write(Path(__file__).with_name("windows_gui_console.py").read_bytes())
+            with sftp.open("ssh_relay_jobs/gui_check.cmd", "wb") as file:
+                file.write(('@echo off\r\n"' + sys.executable +
+                            '" -I "%~dp0gui_console.py"\r\n').encode("ascii"))
+        # Успешный SSH-вход не означает наличия рабочего стола в этом сеансе.
+        check = json.loads(cli("exec", r".\ssh_relay_jobs\gui_check.cmd", code=2))
+        assert check == {"check": "session_zero", "application_started": False}, check
+        print("Проверка GUI отклонила сеанс 0 без запуска приложения.", flush=True)
         _, out, err = console.exec_command(r".\ssh_relay_jobs\job.cmd serve --once", timeout=60)
         try:
             manual = ready(None)
