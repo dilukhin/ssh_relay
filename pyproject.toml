@@ -33,6 +33,7 @@ py-modules = [
   "ssh_relay_windows_worker",
   "ssh_relay_windows_transfer",
   "ssh_relay_sudo_jobs",
+  "ssh_relay_sudo_inspect",
   "ssh_relay_sudo_job_remote",
   "ssh_relay_verified_identity",
   "ssh_relay_outcomes",
